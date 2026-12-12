@@ -4,10 +4,11 @@ import logging
 import os
 import subprocess
 from datetime import datetime
-from tkinter import Tk, filedialog
 
 from filesync.adb import build_shell_command, parse_devices, resolve_adb_path, run_shell
+from filesync.config import load_env_file, normalize_adb_input, save_env_value
 from filesync.copy import Endpoint, dest_prefix_for, source_job_stats, sync_directories
+from filesync.tuner import copy_jobs_mode
 from filesync.manifest import load_manifest
 from filesync.paths import is_ignored, join_mtp_path, join_relpath, parent_mtp_path, prune_ignore_prefixes
 from filesync.sizes import local_tree_size, parse_du_sk
@@ -54,7 +55,18 @@ def select_device(devices: list[tuple[str, str | None]], choose) -> str | None:
 
 
 def select_local_directory(title: str) -> str:
-    root = Tk()
+    """Open a folder picker. Returns "" if cancelled or no GUI is available.
+
+    tkinter is imported lazily: on Linux it needs the ``python3-tk`` package
+    and a display, and headless machines should still work via "Type a path".
+    """
+    try:
+        from tkinter import Tk, filedialog
+
+        root = Tk()
+    except Exception:
+        ui.warn("No folder picker available here (needs tkinter and a display). Use 'Type a path'.")
+        return ""
     root.withdraw()
     try:
         path = filedialog.askdirectory(title=title)
@@ -72,9 +84,12 @@ def prompt_local_directory(label: str, ask=ui.ask, browse=select_local_directory
         if choice.lower() == "b":
             return None
         if choice == "1":
-            return browse(f"Select {label} directory")
+            picked = browse(f"Select {label} directory")
+            if picked:
+                return picked
+            continue
         if choice == "2":
-            typed = ask("Path: ").strip().strip('"')
+            typed = os.path.expanduser(ask("Path: ").strip().strip('"'))
             if os.path.isdir(typed):
                 return os.path.abspath(typed)
             ui.warn("That path is not a folder.")
@@ -242,12 +257,37 @@ def run_once(
     )
 
 
-def _prompt_mtp_endpoint(start_path: str = MTP_ROOT) -> tuple[Endpoint | None, str | None]:
-    """Resolve ADB, pick a device, walk folders. None endpoint means user went back."""
+def resolve_adb_or_prompt(ask=ui.ask) -> str | None:
+    """Find ADB; if it can't be found, ask once for its location and remember it.
+
+    The answer is saved as ``ADB_PATH`` in ``.env`` next to FileSync.py so the
+    user is never asked again. Returns None if the user skips.
+    """
     try:
-        adb = resolve_adb_path()
+        return resolve_adb_path()
     except FileNotFoundError as exc:
         ui.error(str(exc))
+    ui.hint("Enter the path to adb (or to its platform-tools folder). Press Enter to cancel.")
+    while True:
+        typed = ask("ADB path: ").strip()
+        if not typed:
+            return None
+        adb = normalize_adb_input(typed)
+        if adb:
+            os.environ["ADB_PATH"] = adb
+            try:
+                saved = save_env_value("ADB_PATH", adb)
+                ui.success(f"Saved ADB_PATH to {saved}")
+            except OSError as exc:
+                ui.warn(f"Using it for this run only (could not write .env: {exc})")
+            return adb
+        ui.warn("No adb found there. Try the full path to adb, or the platform-tools folder.")
+
+
+def _prompt_mtp_endpoint(start_path: str = MTP_ROOT) -> tuple[Endpoint | None, str | None]:
+    """Resolve ADB, pick a device, walk folders. None endpoint means user went back."""
+    adb = resolve_adb_or_prompt()
+    if adb is None:
         return Endpoint(kind="mtp", path=""), None
 
     try:
@@ -499,6 +539,7 @@ def confirm_copy(
 
 
 def main() -> None:
+    load_env_file()
     run_id = datetime.now().strftime("%d %B %Y - %H:%M:%S")
     ui.header("FileSync", run_id)
     ui.hint("Copy files phone ↔ PC and keep original dates.")
@@ -571,10 +612,8 @@ def main() -> None:
             )
         adb = dest_adb or source_adb
         if (source.kind == "mtp" or dest.kind == "mtp") and adb is None:
-            try:
-                adb = resolve_adb_path()
-            except FileNotFoundError as exc:
-                ui.error(str(exc))
+            adb = resolve_adb_or_prompt()
+            if adb is None:
                 continue
         ui.hint("Counting files and size…")
         stats = source_job_stats(
@@ -591,6 +630,16 @@ def main() -> None:
         if decision == "cancel":
             ui.warn("Cancelled.")
         else:
+            fixed_jobs, auto_tune = copy_jobs_mode()
+            copy_files = int(stats.get("copy_files") or 0)
+            parallel = copy_files > 1 and (
+                (source.kind == "mtp" and dest.kind == "local")
+                or (source.kind == "local" and dest.kind == "mtp")
+            )
+            if parallel and auto_tune:
+                ui.hint("Parallel workers: auto (tuned at start of copy).")
+            elif parallel and fixed_jobs and fixed_jobs > 1:
+                ui.hint(f"Parallel copy: {fixed_jobs} workers (FILESYNC_JOBS).")
             try:
                 counts = run_once(
                     source,

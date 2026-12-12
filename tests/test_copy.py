@@ -38,6 +38,11 @@ def _without_elapsed(result: dict) -> dict:
     return data
 
 
+def _mock_mtp_atomic_helpers(monkeypatch, copy_mod):
+    monkeypatch.setattr(copy_mod, "remove_remote", lambda *a, **k: None)
+    monkeypatch.setattr(copy_mod, "rename_remote", lambda *a, **k: None)
+
+
 def test_same_size_only_when_equal():
     assert same_size(10, 10) is True
     assert same_size(None, 10) is False
@@ -104,6 +109,52 @@ def test_failed_copy_does_not_enter_manifest(tmp_path: Path, monkeypatch):
     assert result["failed"] == 1
     assert load_manifest(str(dst)) is None or "f.bin" not in (load_manifest(str(dst)).files if load_manifest(str(dst)) else {})
     assert not (dst / "f.bin").exists()
+
+
+def test_failed_copy_preserves_existing_dest_file(tmp_path: Path, monkeypatch):
+    import filesync.copy as copy_mod
+
+    src = tmp_path / "a"
+    dst = tmp_path / "b"
+    src.mkdir()
+    dst.mkdir()
+    (src / "photo.jpg").write_bytes(b"new-image-bytes")
+    (dst / "photo.jpg").write_bytes(b"original-good-image")
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(copy_mod.shutil, "copy2", boom)
+    result = sync_directories(Endpoint("local", str(src)), Endpoint("local", str(dst)), None, None)
+
+    assert result["failed"] == 1
+    assert (dst / "photo.jpg").read_bytes() == b"original-good-image"
+    assert not (dst / "photo.jpg.filesync.partial").exists()
+
+
+def test_failed_copy_removes_partial_file(tmp_path: Path, monkeypatch):
+    import filesync.copy as copy_mod
+
+    src = tmp_path / "a"
+    dst = tmp_path / "b"
+    src.mkdir()
+    dst.mkdir()
+    (src / "photo.jpg").write_bytes(b"abc")
+
+    real_copy2 = copy_mod.shutil.copy2
+
+    def copy_then_fail(src_path, dst_path, *args, **kwargs):
+        real_copy2(src_path, dst_path, *args, **kwargs)
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(copy_mod.shutil, "copy2", copy_then_fail)
+    monkeypatch.setattr(copy_mod, "_replace_with_retry", lambda *_a, **_k: (_ for _ in ()).throw(OSError("replace failed")))
+
+    result = sync_directories(Endpoint("local", str(src)), Endpoint("local", str(dst)), None, None)
+
+    assert result["failed"] == 1
+    assert not (dst / "photo.jpg").exists()
+    assert not (dst / "photo.jpg.filesync.partial").exists()
 
 
 def test_capture_failure_still_copies_bytes(tmp_path: Path, monkeypatch):
@@ -173,6 +224,7 @@ def test_apply_times_failure_after_copy_is_caught_and_counted(tmp_path: Path, mo
     monkeypatch.setattr(copy_mod, "remote_exists", lambda *a, **k: False)
     monkeypatch.setattr(copy_mod, "remote_size", lambda *a, **k: None)
     monkeypatch.setattr(copy_mod, "write_android_times", boom)
+    _mock_mtp_atomic_helpers(monkeypatch, copy_mod)
 
     source = Endpoint(kind="local", path=str(src))
     dest = Endpoint(kind="mtp", path="/sdcard/Dest", device="SERIAL")
@@ -200,6 +252,7 @@ def test_local_to_mtp_pushes_and_applies_times(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         copy_mod, "write_android_times", lambda adb, serial, remote, times: touched.append((remote, times))
     )
+    _mock_mtp_atomic_helpers(monkeypatch, copy_mod)
 
     source = Endpoint(kind="local", path=str(src))
     dest = Endpoint(kind="mtp", path="/sdcard/Dest", device="SERIAL")
@@ -207,7 +260,7 @@ def test_local_to_mtp_pushes_and_applies_times(tmp_path: Path, monkeypatch):
     result = sync_directories(source, dest, adb="adb", logger=None, mtp_manifest_dir=str(tmp_path / "logs"))
 
     assert _without_elapsed(result) == _counts(copied=1, copied_bytes=3)
-    assert pushed == [(str(src / "f.bin"), "/sdcard/Dest/f.bin")]
+    assert pushed == [(str(src / "f.bin"), "/sdcard/Dest/f.bin.filesync.partial")]
     assert len(touched) == 1
     assert touched[0][0] == "/sdcard/Dest/f.bin"
 
@@ -233,6 +286,7 @@ def test_local_to_mtp_without_manifest_uses_pc_file_times(tmp_path: Path, monkey
     monkeypatch.setattr(
         copy_mod, "write_android_times", lambda adb, serial, remote, times: touched.append((remote, times))
     )
+    _mock_mtp_atomic_helpers(monkeypatch, copy_mod)
 
     source = Endpoint(kind="local", path=str(src))
     dest = Endpoint(kind="mtp", path="/sdcard/", device="SERIAL")
@@ -282,6 +336,7 @@ def test_local_to_mtp_prefers_manifest_times_over_windows_dates(tmp_path: Path, 
     monkeypatch.setattr(
         copy_mod, "write_android_times", lambda adb, serial, remote, times: touched.append((remote, times))
     )
+    _mock_mtp_atomic_helpers(monkeypatch, copy_mod)
 
     source = Endpoint(kind="local", path=str(src))
     result = sync_directories(
@@ -353,6 +408,7 @@ def test_mtp_dest_persists_manifest_to_logs_dir_without_touching_source_manifest
     monkeypatch.setattr(copy_mod, "remote_exists", lambda *a, **k: False)
     monkeypatch.setattr(copy_mod, "remote_size", lambda *a, **k: None)
     monkeypatch.setattr(copy_mod, "write_android_times", lambda *a, **k: None)
+    _mock_mtp_atomic_helpers(monkeypatch, copy_mod)
 
     logs_dir = tmp_path / "logs"
     source = Endpoint(kind="local", path=str(src))
@@ -435,6 +491,7 @@ def test_mtp_dest_mkdir_parent_before_push(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(copy_mod, "remote_exists", lambda *a, **k: False)
     monkeypatch.setattr(copy_mod, "remote_size", lambda *a, **k: None)
     monkeypatch.setattr(copy_mod, "write_android_times", lambda *a, **k: None)
+    _mock_mtp_atomic_helpers(monkeypatch, copy_mod)
 
     sync_directories(
         Endpoint("local", str(src)),
@@ -502,11 +559,11 @@ def test_keyboard_interrupt_returns_partial_summary(tmp_path: Path, monkeypatch)
     real_copy = copy_mod.copy_bytes
     seen = {"n": 0}
 
-    def flaky(source, dest, relpath, adb, dest_relpath=None):
+    def flaky(source, dest, relpath, adb, dest_relpath=None, ensure_dirs=True, **kwargs):
         seen["n"] += 1
         if seen["n"] >= 2:
             raise KeyboardInterrupt
-        return real_copy(source, dest, relpath, adb, dest_relpath=dest_relpath)
+        return real_copy(source, dest, relpath, adb, dest_relpath=dest_relpath, ensure_dirs=ensure_dirs, **kwargs)
 
     monkeypatch.setattr(copy_mod, "copy_bytes", flaky)
     result = sync_directories(Endpoint("local", str(src)), Endpoint("local", str(dst)), None, None)
@@ -538,7 +595,7 @@ def test_unexpected_error_returns_partial_summary(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(copy_mod, "dest_size", flaky)
     result = sync_directories(Endpoint("local", str(src)), Endpoint("local", str(dst)), None, None)
     assert result["copied"] == 1
-    assert result["error"] == "disk vanished"
+    assert result["failed"] == 1
     assert (dst / "one.bin").exists()
 
 
@@ -656,3 +713,76 @@ def test_planned_sync_only_visits_files_not_already_on_dest(tmp_path: Path, monk
     assert result["copied_bytes"] == 2
     assert result["skipped_bytes"] == 5
 
+
+def test_resolve_copy_jobs_defaults_and_caps():
+    from filesync.copy import resolve_copy_jobs
+
+    assert resolve_copy_jobs({}) == 4
+    assert resolve_copy_jobs({"FILESYNC_JOBS": "6"}) == 6
+    assert resolve_copy_jobs({"FILESYNC_JOBS": "99"}) == 8
+    assert resolve_copy_jobs({"FILESYNC_JOBS": "0"}) == 1
+    assert resolve_copy_jobs({"FILESYNC_JOBS": "nope"}) == 4
+
+
+def test_parallel_mtp_to_local_uses_concurrent_workers(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    import filesync.copy as copy_mod
+
+    dst = tmp_path / "backup"
+    dst.mkdir()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    paths = [f"Media/f{i}.opus" for i in range(16)]
+
+    def fake_pull(_adb, _serial, _remote, local):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.06)
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        Path(local).write_bytes(b"x" * 64)
+        with lock:
+            active -= 1
+
+    monkeypatch.setattr(copy_mod, "list_remote_files", lambda *a, **k: paths)
+    monkeypatch.setattr(copy_mod, "remote_size", lambda *a, **k: 64)
+    monkeypatch.setattr(
+        copy_mod,
+        "read_android_times",
+        lambda *a, **k: FileTimes(mtime=1700000123, atime=1700000123, birth=0),
+    )
+    monkeypatch.setattr(copy_mod, "pull", fake_pull)
+
+    source = Endpoint(kind="mtp", path="/sdcard/GBWhatsApp/", device="SERIAL")
+    dest = Endpoint(kind="local", path=str(dst))
+    result = sync_directories(source, dest, adb="adb", logger=None, copy_jobs=4)
+
+    assert result["copied"] == 16
+    assert peak >= 2
+
+
+
+def test_copy_bytes_reports_progress_from_size_watcher(tmp_path, monkeypatch):
+    import filesync.copy as copy_mod
+
+    seen = []
+    sizes = iter([10, 20, 30])
+    monkeypatch.setattr(copy_mod, "PROGRESS_POLL_SECONDS", 0.01)
+    watcher = copy_mod._SizeWatcher(lambda: next(sizes, 30), seen.append)
+    with watcher:
+        import time as _t
+
+        _t.sleep(0.15)
+    assert seen[:3] == [10, 20, 30]
+
+
+def test_size_watcher_without_callback_starts_no_thread():
+    import filesync.copy as copy_mod
+
+    watcher = copy_mod._SizeWatcher(lambda: 1, None)
+    with watcher:
+        assert watcher._thread is None

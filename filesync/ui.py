@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import deque
+import threading
 
+from filesync.metrics import TransferMetrics, render_file_progress_bar
 from filesync.sizes import (
     ThroughputWindow,
     display_path,
@@ -269,7 +271,7 @@ def sync_progress(relpaths: list[str], total_bytes: int = 0, copy_bytes: int = 0
 
 
 class TransferDashboard:
-    """Live last-5 transfer log plus byte-based speed, remaining, and ETA."""
+    """Live last-5 transfer log, sparklines, byte progress, and wall-clock ETA."""
 
     def __init__(self, relpaths: list[str], total_bytes: int = 0, copy_bytes: int = 0):
         self._relpaths = relpaths
@@ -283,11 +285,27 @@ class TransferDashboard:
         self.copied_bytes = 0
         self._log: deque[tuple[str, int, float, float]] = deque(maxlen=5)
         self._window = ThroughputWindow(5)
-        self._current = "Starting…"
-        self._current_size = 0
+        self._metrics = TransferMetrics()
+        self._active: dict[str, int] = {}
+        self._inflight: dict[str, int] = {}
         self._live = None
+        self._lock = threading.Lock()
+
+    @property
+    def files_remaining(self) -> int:
+        return max(0, self.total_files - self.done_files)
+
+    def _sample_metrics(self, transfer_bps: float = 0.0) -> None:
+        self._metrics.record(
+            copied_bytes=self.copied_bytes + sum(self._inflight.values()),
+            files_done=self.done_files,
+            total_files=self.total_files,
+            transfer_bps=transfer_bps,
+        )
 
     def __enter__(self):
+        self._metrics.start()
+        self._sample_metrics()
         if _RICH and _CONSOLE is not None and getattr(_CONSOLE, "is_terminal", False):
             from rich.live import Live
 
@@ -304,33 +322,56 @@ class TransferDashboard:
         return iter(self._relpaths)
 
     def update_file(self, relpath: str, size: int) -> None:
-        self._current = relpath
-        self._current_size = max(0, int(size or 0))
+        with self._lock:
+            self._active[relpath] = max(0, int(size or 0))
+        self._refresh()
+
+    def update_progress(self, relpath: str, done_bytes: int) -> None:
+        """Bytes written so far for a file still in flight (partial-file size)."""
+        with self._lock:
+            size = self._active.get(relpath)
+            if size is None:
+                return
+            done = max(0, int(done_bytes or 0))
+            self._inflight[relpath] = min(done, size) if size else done
+            self._sample_metrics()
         self._refresh()
 
     def record_copy(self, relpath: str, size: int, seconds: float) -> None:
         size = max(0, int(size or 0))
         seconds = max(0.0, float(seconds or 0))
         speed = size / seconds if seconds > 0 else 0.0
-        self._log.append((relpath, size, seconds, speed))
-        self._window.add(size, seconds)
-        self.copied_bytes += size
-        self.remaining_bytes = max(0, self.remaining_bytes - size)
-        self.done_files += 1
-        self._current = relpath
-        self._current_size = size
+        with self._lock:
+            self._active.pop(relpath, None)
+            self._inflight.pop(relpath, None)
+            self._log.append((relpath, size, seconds, speed))
+            self._window.add(size, seconds)
+            self.copied_bytes += size
+            self.remaining_bytes = max(0, self.remaining_bytes - size)
+            self.done_files += 1
+            self._sample_metrics(transfer_bps=speed)
         self._refresh()
         if self._live is None:
             print(
                 f"  {relpath}  {format_size(size)}  {format_duration(seconds)}  {format_speed(speed)}"
             )
 
-    def record_skip(self, size: int) -> None:
-        self.done_files += 1
+    def record_skip(self, size: int, relpath: str = "") -> None:
+        with self._lock:
+            if relpath:
+                self._active.pop(relpath, None)
+                self._inflight.pop(relpath, None)
+            self.done_files += 1
+            self._sample_metrics()
         self._refresh()
 
-    def record_fail(self, size: int = 0) -> None:
-        self.done_files += 1
+    def record_fail(self, size: int = 0, relpath: str = "") -> None:
+        with self._lock:
+            if relpath:
+                self._active.pop(relpath, None)
+                self._inflight.pop(relpath, None)
+            self.done_files += 1
+            self._sample_metrics()
         self._refresh()
 
     def _refresh(self) -> None:
@@ -345,11 +386,55 @@ class TransferDashboard:
     def _show_path(self, relpath: str) -> str:
         return display_path(relpath, self._path_width())
 
+    def _format_active_size(self, size: int) -> str:
+        return format_size(size) if size > 0 else "—"
+
     def _render(self):
         from rich.console import Group
         from rich.progress_bar import ProgressBar
         from rich.table import Table
         from rich.text import Text
+
+        with self._lock:
+            log_rows = list(self._log)
+            inflight = dict(self._inflight)
+            copied_bytes = self.copied_bytes + sum(inflight.values())
+            remaining_bytes = max(0, self.remaining_bytes - sum(inflight.values()))
+            copy_bytes = self.copy_bytes
+            done_files = self.done_files
+            total_files = self.total_files
+            active_items = sorted(self._active.items())
+            live_speed = self._window.bytes_per_second()
+            overall_speed = self._metrics.overall_bps() or live_speed
+            speed_line = self._metrics.speed_sparkline()
+            active_files = len(active_items)
+            files_bar = render_file_progress_bar(
+                done_files,
+                total_files,
+                active=active_files,
+                width=self._metrics.spark_width,
+            )
+            files_remaining = max(0, total_files - done_files)
+
+        active_table = Table(
+            show_header=True,
+            box=None,
+            padding=(0, 1),
+            expand=True,
+            title=f"Active transfers ({active_files})" if active_files else "Active transfers",
+            title_style="bold cyan",
+        )
+        active_table.add_column("File", overflow="ellipsis", no_wrap=True, min_width=40, ratio=1)
+        active_table.add_column("Size", justify="right", no_wrap=True)
+        if active_items:
+            for relpath, size in active_items:
+                done = inflight.get(relpath, 0)
+                label = f"{format_size(done)} / {format_size(size)}" if done and size else self._format_active_size(size)
+                active_table.add_row(self._show_path(relpath), label)
+        elif done_files == 0:
+            active_table.add_row("Starting…", "")
+        else:
+            active_table.add_row("—", "")
 
         table = Table(
             show_header=True,
@@ -363,7 +448,7 @@ class TransferDashboard:
         table.add_column("Size", justify="right", no_wrap=True)
         table.add_column("Time", justify="right", no_wrap=True)
         table.add_column("Speed", justify="right", no_wrap=True)
-        rows = list(self._log)
+        rows = log_rows
         if not rows:
             table.add_row("—", "", "", "")
         else:
@@ -375,31 +460,36 @@ class TransferDashboard:
                     format_speed(speed),
                 )
 
-        live_speed = self._window.bytes_per_second()
-        eta_speed = self._window.overall_bytes_per_second() or live_speed
-        remaining = self.remaining_bytes if self.copy_bytes else None
-        eta = format_eta(eta_seconds(remaining or 0, eta_speed) if remaining is not None else None)
-        frac = (self.done_files / self.total_files) if self.total_files else 0.0
-        if self.copy_bytes:
-            totals = f"{format_size(self.copied_bytes)} / {format_size(self.copy_bytes)} to copy"
-            left = f"{format_size(self.remaining_bytes)} left"
+        remaining = remaining_bytes if copy_bytes else None
+        eta = format_eta(eta_seconds(remaining or 0, overall_speed) if remaining is not None else None)
+        byte_frac = (copied_bytes / copy_bytes) if copy_bytes else 0.0
+        byte_frac = min(1.0, max(0.0, byte_frac))
+        if copy_bytes:
+            totals = f"{format_size(copied_bytes)} / {format_size(copy_bytes)} to copy"
+            left = f"{format_size(remaining_bytes)} left"
         else:
-            totals = format_size(self.copied_bytes)
+            totals = format_size(copied_bytes)
             left = "left ?"
 
-        current = self._show_path(self._current)
-        if self._current_size:
-            current = f"{current}  {format_size(self._current_size)}"
+        files_left = f"{files_remaining:,} files left"
+        files_meta = f"  {done_files:,} / {total_files:,} done"
+        if active_files:
+            files_meta += f"  ({active_files} active)"
 
-        status = Text()
-        status.append(current + "\n")
-        bar = ProgressBar(total=1.0, completed=frac, width=28)
+        bar = ProgressBar(total=1.0, completed=byte_frac, width=28)
         meta = Text.assemble(
             ("  ", ""),
             (totals, "bold"),
-            (f"  {format_speed(live_speed)}", "cyan"),
+            (f"  {format_speed(overall_speed)} overall", "cyan"),
             (f"  ETA {eta}", "cyan"),
             (f"  {left}", "dim"),
-            (f"  {self.done_files:,}/{self.total_files:,}", "dim"),
         )
-        return Group(table, Text(""), status, bar, meta)
+        charts = Text.assemble(
+            ("  Speed   ", "dim"),
+            (speed_line, "cyan"),
+            ("\n  Files   ", "dim"),
+            (files_bar, "yellow"),
+            (files_meta, "yellow"),
+            (f"  {files_left}", "dim"),
+        )
+        return Group(active_table, Text(""), table, Text(""), bar, meta, charts)

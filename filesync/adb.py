@@ -1,18 +1,114 @@
 from __future__ import annotations
 
+import glob
+import ntpath
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 
 from filesync.paths import normalize_relpath
 from filesync.sizes import parse_du_sk
 
-DEFAULT_ADB_PATH = r"C:\Users\mervi\AppData\Local\Android\Sdk\platform-tools\adb.exe"
 
 
-def resolve_adb_path(env=None, which=None, exists=None) -> str:
+def default_adb_path(env=None) -> str:
+    """Android Studio's default Windows platform-tools location.
+
+    Built from ``%LOCALAPPDATA%`` (falling back to ``%USERPROFILE%``) so no
+    user name is hardcoded.
+    """
+    env = os.environ if env is None else env
+    base = env.get("LOCALAPPDATA")
+    if not base:
+        home = env.get("USERPROFILE") or os.path.expanduser("~")
+        base = ntpath.join(home, "AppData", "Local")
+    return ntpath.join(base, "Android", "Sdk", "platform-tools", "adb.exe")
+
+
+def is_wsl(env=None, platform: str | None = None) -> bool:
+    """True when running inside Windows Subsystem for Linux."""
+    env = os.environ if env is None else env
+    platform = sys.platform if platform is None else platform
+    if platform != "linux":
+        return False
+    if env.get("WSL_DISTRO_NAME") or env.get("WSL_INTEROP"):
+        return True
+    try:
+        with open("/proc/version", encoding="utf-8") as handle:
+            return "microsoft" in handle.read().lower()
+    except OSError:
+        return False
+
+
+WSL_WINDOWS_SDK_GLOB = "/mnt/c/Users/*/AppData/Local/Android/Sdk/platform-tools/adb.exe"
+
+
+def default_adb_candidates(
+    env=None, platform: str | None = None, wsl: bool | None = None, globber=glob.glob
+) -> list[str]:
+    """Likely ``adb`` locations for this OS, most specific first.
+
+    ``ANDROID_HOME`` / ``ANDROID_SDK_ROOT`` win, then the Android Studio
+    default for the platform. Under WSL the Windows ``adb.exe`` is preferred
+    because a Linux ``adb`` inside WSL cannot see USB phones.
+    """
+    env = os.environ if env is None else env
+    platform = sys.platform if platform is None else platform
+    wsl = is_wsl(env, platform) if wsl is None else wsl
+    windows = platform == "win32"
+    exe = "adb.exe" if windows else "adb"
+    join = ntpath.join if windows else posixpath.join
+    candidates: list[str] = []
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = env.get(var)
+        if root:
+            candidates.append(join(root, "platform-tools", exe))
+    if windows:
+        candidates.append(default_adb_path(env))
+        return candidates
+    if wsl:
+        candidates.extend(sorted(globber(WSL_WINDOWS_SDK_GLOB)))
+    home = env.get("HOME") or os.path.expanduser("~")
+    if platform == "darwin":
+        candidates.append(posixpath.join(home, "Library", "Android", "sdk", "platform-tools", exe))
+    else:
+        candidates.append(posixpath.join(home, "Android", "Sdk", "platform-tools", exe))
+    return candidates
+
+
+def windows_path_to_wsl(path: str) -> str:
+    """``C:\\Users\\me\\adb.exe`` -> ``/mnt/c/Users/me/adb.exe`` (no-op for other paths)."""
+    match = re.match(r"^([A-Za-z]):[\\/](.*)$", path or "")
+    if not match:
+        return path
+    return f"/mnt/{match.group(1).lower()}/" + match.group(2).replace("\\", "/")
+
+
+def _needs_windows_paths(adb: str) -> bool:
+    """A Windows ``adb.exe`` launched from WSL needs Windows-style local paths."""
+    return os.name != "nt" and (adb or "").lower().endswith(".exe")
+
+
+def local_path_for_adb(adb: str, path: str, convert=None) -> str:
+    """Local file path in the form ``adb`` expects (``wslpath -w`` for adb.exe under WSL)."""
+    if not _needs_windows_paths(adb):
+        return path
+    if convert is None:
+        def convert(value: str) -> str:
+            return subprocess.check_output(["wslpath", "-w", value], encoding="utf-8").strip()
+    try:
+        return convert(path) or path
+    except (OSError, subprocess.CalledProcessError):
+        return path
+
+
+def resolve_adb_path(
+    env=None, which=None, exists=None, platform: str | None = None, wsl: bool | None = None, globber=glob.glob
+) -> str:
     env = os.environ if env is None else env
     which = shutil.which if which is None else which
     exists = os.path.exists if exists is None else exists
@@ -22,10 +118,12 @@ def resolve_adb_path(env=None, which=None, exists=None) -> str:
         tried.append(env_path)
         if exists(env_path):
             return env_path
-    tried.append(DEFAULT_ADB_PATH)
-    if exists(DEFAULT_ADB_PATH):
-        return DEFAULT_ADB_PATH
-    on_path = which("adb")
+    for candidate in default_adb_candidates(env, platform, wsl, globber):
+        tried.append(candidate)
+        if exists(candidate):
+            return candidate
+    in_wsl = is_wsl(env, platform) if wsl is None else wsl
+    on_path = (which("adb.exe") if in_wsl else None) or which("adb")
     if on_path:
         tried.append(on_path)
         return on_path
@@ -124,11 +222,21 @@ def _run_transfer(argv: list[str]) -> None:
 
 
 def push(adb: str, serial: str, local: str, remote: str) -> None:
-    _run_transfer([adb, "-s", serial, "push", local, remote])
+    _run_transfer([adb, "-s", serial, "push", local_path_for_adb(adb, local), remote])
 
 
 def pull(adb: str, serial: str, remote: str, local: str) -> None:
-    _run_transfer([adb, "-s", serial, "pull", remote, local])
+    _run_transfer([adb, "-s", serial, "pull", remote, local_path_for_adb(adb, local)])
+
+
+def remove_remote(adb: str, serial: str, remote: str) -> None:
+    run_shell(adb, serial, build_shell_command("rm", "-f", remote))
+
+
+def rename_remote(adb: str, serial: str, src: str, dst: str) -> None:
+    result = run_shell(adb, serial, build_shell_command("mv", src, dst))
+    if result.returncode != 0:
+        raise OSError((result.stderr or result.stdout or "mv failed").strip())
 
 
 def remote_exists(adb: str, serial: str, remote: str) -> bool:

@@ -1,3 +1,4 @@
+from filesync.metrics import render_file_progress_bar
 from filesync.copy import Endpoint
 from filesync import ui
 
@@ -44,11 +45,47 @@ def test_transfer_dashboard_remaining_and_last_five():
             dash.record_copy(f"f{index}.bin", 1000, 0.1)
     assert dash.remaining_bytes == 0
     assert dash.copied_bytes == 6000
+    assert dash.files_remaining == 0
     assert len(dash._log) == 5
     names = [row[0] for row in dash._log]
     assert names == ["f2.bin", "f3.bin", "f4.bin", "f5.bin", "f6.bin"]
     assert "f0.bin" not in names
     assert dash._window.bytes_per_second() > 0
+    assert dash._metrics.overall_bps() > 0
+    assert len(dash._metrics.speed_sparkline()) == 20
+
+
+def test_transfer_dashboard_files_progress_bar_and_active():
+    dash = ui.TransferDashboard(["a.bin", "b.bin", "c.bin", "d.bin"], total_bytes=4000, copy_bytes=4000)
+    with dash:
+        dash.update_file("a.bin", 1000)
+        dash.update_file("b.bin", 1000)
+        assert len(dash._active) == 2
+        bar = render_file_progress_bar(dash.done_files, dash.total_files, active=len(dash._active), width=20)
+        assert "▓" in bar
+        assert "░" in bar
+        dash.record_copy("a.bin", 1000, 0.2)
+        dash.record_copy("b.bin", 1000, 0.2)
+    assert dash.files_remaining == 2
+    done_bar = render_file_progress_bar(dash.done_files, dash.total_files, width=20)
+    assert done_bar.count("█") == 10
+
+
+def test_transfer_dashboard_active_table_lists_all_workers():
+    dash = ui.TransferDashboard(["a.bin", "b.bin", "c.bin"], total_bytes=3000, copy_bytes=3000)
+    dash.update_file("b.bin", 500)
+    dash.update_file("a.bin", 1000)
+    dash.update_file("c.bin", 1500)
+    rendered = dash._render()
+    assert dash._active == {"a.bin": 1000, "b.bin": 500, "c.bin": 1500}
+    assert rendered is not None
+
+
+def test_transfer_dashboard_files_remaining_after_partial_run():
+    dash = ui.TransferDashboard(["a.bin", "b.bin", "c.bin"], total_bytes=3000, copy_bytes=3000)
+    with dash:
+        dash.record_copy("a.bin", 1000, 0.2)
+    assert dash.files_remaining == 2
 
 
 def test_transfer_dashboard_skip_does_not_change_copy_remaining():
@@ -59,3 +96,24 @@ def test_transfer_dashboard_skip_does_not_change_copy_remaining():
         dash.record_copy("b.bin", 1000, 0.5)
         assert dash.remaining_bytes == 0
     assert dash._window.overall_bytes_per_second() == 2000.0
+
+
+def test_transfer_dashboard_counts_inflight_bytes_for_single_large_file():
+    dash = ui.TransferDashboard(["big.mkv"], total_bytes=1000, copy_bytes=1000)
+    with dash:
+        dash.update_file("big.mkv", 1000)
+        dash.update_progress("big.mkv", 400)
+        assert dash._inflight == {"big.mkv": 400}
+        assert dash._metrics.overall_bps() >= 0
+        dash.update_progress("big.mkv", 5000)  # never exceeds file size
+        assert dash._inflight["big.mkv"] == 1000
+        dash.record_copy("big.mkv", 1000, 1.0)
+    assert dash._inflight == {}
+    assert dash.copied_bytes == 1000
+    assert dash.remaining_bytes == 0
+
+
+def test_transfer_dashboard_ignores_progress_for_unknown_file():
+    dash = ui.TransferDashboard(["a.bin"], total_bytes=10, copy_bytes=10)
+    dash.update_progress("a.bin", 5)
+    assert dash._inflight == {}

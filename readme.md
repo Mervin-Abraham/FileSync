@@ -1,6 +1,6 @@
 # FileSync
 
-FileSync is a Windows command-line tool for **one-way folder backup** between an Android phone and this PC. It copies photos, videos, documents, and other files you can see under `/sdcard/`, and it **keeps the original dates** on those files.
+FileSync is a command-line tool (Windows, Linux and macOS) for **one-way folder backup** between an Android phone and this PC. It copies photos, videos, documents, and other files you can see under `/sdcard/`, and it **keeps the original dates** on those files.
 
 The usual job is a two-step phone move:
 
@@ -30,7 +30,7 @@ Do this on the **Windows PC** you will use as the backup machine.
 
 | Item | Notes |
 |------|--------|
-| Windows 10 or 11 | Run FileSync from **PowerShell**, not WSL |
+| Windows 10 or 11 | Run FileSync from **PowerShell**, not WSL (Linux/macOS: see [Linux and macOS](#linux-and-macos)) |
 | Python 3.10+ | In a terminal: `py -3 --version` |
 | USB cable | Data cable, not charge-only |
 | Android phone | **Developer options** → **USB debugging** on |
@@ -52,11 +52,14 @@ Install [Android platform-tools](https://developer.android.com/tools/releases/pl
 
 FileSync looks for ADB in this order:
 
-1. Environment variable `ADB_PATH` (full path to `adb.exe`)
-2. `C:\Users\<you>\AppData\Local\Android\Sdk\platform-tools\adb.exe`
-3. `adb` on your PATH
+1. `ADB_PATH` (environment variable, or a line in the `.env` file next to `FileSync.py`)
+2. `ANDROID_HOME` / `ANDROID_SDK_ROOT`
+3. Android Studio's default folder (`%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` on Windows)
+4. `adb` on your PATH
 
-If ADB is somewhere else:
+**If none of those find it, FileSync asks once** ("ADB path:"). Type the path to `adb.exe` or to its `platform-tools` folder and it saves the answer as `ADB_PATH` in `.env`, so you are never asked again.
+
+You can also set it by hand: copy `.env.example` to `.env` and edit, or for one session only:
 
 ```powershell
 $env:ADB_PATH = "C:\platform-tools\adb.exe"
@@ -76,6 +79,29 @@ adb devices
 ```
 
 You want a line like `ABC123XYZ    device`. If it says `unauthorized`, unlock the phone and tap Allow.
+
+---
+
+## Linux and macOS
+
+FileSync also runs on Linux and macOS. Differences from the Windows steps above:
+
+```bash
+cd FileSync
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt     # pywin32 is Windows-only and is skipped
+python3 FileSync.py
+```
+
+- **ADB:** install `adb` (`sudo apt install adb` on Debian/Ubuntu, `brew install android-platform-tools` on macOS). FileSync checks `ADB_PATH` (also read from `.env`), then `ANDROID_HOME` / `ANDROID_SDK_ROOT`, then `~/Android/Sdk/platform-tools/adb` (Linux) or `~/Library/Android/sdk/platform-tools/adb` (macOS), then `adb` on your PATH.
+- **Udev rules (Linux):** if `adb devices` shows `no permissions`, install your distro's `android-udev-rules` package (or add a rule for your phone) and replug.
+- **Folder picker:** "Browse…" needs tkinter (`sudo apt install python3-tk`) and a desktop session. Without them, use **Type a path** (`~` works).
+- **Dates:** the modified and access dates are preserved. Windows can also set a file's *creation* date; Linux cannot, so only the modified/access dates are restored there.
+- **WSL (Windows Subsystem for Linux):** you can run FileSync from WSL and still use a phone plugged into Windows. Inside WSL, FileSync detects Windows' `adb.exe` (e.g. `/mnt/c/Users/<you>/AppData/Local/Android/Sdk/platform-tools/adb.exe`, or `adb.exe` on your PATH) and converts file paths for it automatically. Notes:
+  - Do **not** install Linux `adb` and expect it to see the phone; USB is not passed into WSL by default. FileSync prefers `adb.exe` under WSL for this reason.
+  - Plug the phone into Windows and check it with `adb.exe devices` from WSL. It must say `device`.
+  - Use `/mnt/c/...` paths for PC folders when you can (e.g. `/mnt/c/Users/<you>/Downloads/...`). Folders inside the WSL home also work but are slower, since `adb.exe` reads them over `\\wsl.localhost\...`.
+  - In `.env` or at the "ADB path:" prompt you can type either `/mnt/c/...` or `C:\...` for `adb.exe`.
 
 ---
 
