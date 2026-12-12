@@ -1,4 +1,5 @@
 import shlex
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -155,15 +156,50 @@ def test_ensure_remote_parent_mkdir_p(mock_run_shell):
     assert shlex.split(args[2][2]) == ["mkdir", "-p", "/sdcard/DCIM/Camera"]
 
 
-@patch("filesync.adb.subprocess.run")
-def test_pull_and_push_hide_adb_byte_output(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+@patch("filesync.adb.subprocess.Popen")
+def test_pull_and_push_hide_adb_byte_output(mock_popen):
+    mock_popen.return_value.communicate.return_value = ("", "")
+    mock_popen.return_value.returncode = 0
     pull("adb", "serial", "/sdcard/a.jpg", r"D:\a.jpg")
     push("adb", "serial", r"D:\a.jpg", "/sdcard/a.jpg")
-    assert mock_run.call_count == 2
-    for call in mock_run.call_args_list:
-        assert call.kwargs["capture_output"] is True
-        assert call.kwargs["check"] is True
+    assert mock_popen.call_count == 2
+    for call in mock_popen.call_args_list:
+        assert call.kwargs["stdout"] is subprocess.PIPE
+        assert call.kwargs["stderr"] is subprocess.PIPE
+
+
+@patch("filesync.adb.subprocess.Popen")
+def test_transfer_failure_raises_called_process_error(mock_popen):
+    mock_popen.return_value.communicate.return_value = ("", "boom")
+    mock_popen.return_value.returncode = 1
+    with pytest.raises(subprocess.CalledProcessError):
+        push("adb", "serial", "/a", "/sdcard/a")
+
+
+def test_terminate_active_transfers_stops_running_process():
+    import sys
+    import threading
+    import time
+
+    from filesync.adb import _run_transfer, terminate_active_transfers
+
+    errors = []
+
+    def run():
+        try:
+            _run_transfer([sys.executable, "-c", "import time; time.sleep(60)"])
+        except subprocess.CalledProcessError as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.5)
+    started = time.perf_counter()
+    terminate_active_transfers()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert time.perf_counter() - started < 8
+    assert len(errors) == 1
 
 
 @patch("filesync.adb.run_shell")
@@ -239,8 +275,11 @@ def test_local_path_for_adb_converts_only_for_exe_under_wsl():
     from filesync.adb import local_path_for_adb
 
     conv = lambda p: "C:\\" + p.removeprefix("/mnt/c/").replace("/", "\\")
-    assert local_path_for_adb("/usr/bin/adb", "/mnt/c/a/b.mkv", convert=conv) == "/mnt/c/a/b.mkv"
-    assert local_path_for_adb("/mnt/c/x/adb.exe", "/mnt/c/a/b.mkv", convert=conv) == "C:\\a\\b.mkv"
+    kw = {"convert": conv, "host_is_windows": False}
+    assert local_path_for_adb("/usr/bin/adb", "/mnt/c/a/b.mkv", **kw) == "/mnt/c/a/b.mkv"
+    assert local_path_for_adb("/mnt/c/x/adb.exe", "/mnt/c/a/b.mkv", **kw) == "C:\\a\\b.mkv"
+    # On a real Windows host adb.exe takes native paths unchanged.
+    assert local_path_for_adb("C:\\x\\adb.exe", "C:\\a\\b.mkv", convert=conv, host_is_windows=True) == "C:\\a\\b.mkv"
 
 
 def test_push_passes_converted_path(monkeypatch):
@@ -260,3 +299,16 @@ def test_windows_path_to_wsl():
 
     assert windows_path_to_wsl(r"C:\Users\me\adb.exe") == "/mnt/c/Users/me/adb.exe"
     assert windows_path_to_wsl("/usr/bin/adb") == "/usr/bin/adb"
+
+
+@patch("filesync.adb.subprocess.Popen")
+def test_transfer_kills_adb_when_interrupted(mock_popen):
+    from filesync import adb as adb_mod
+
+    proc = mock_popen.return_value
+    proc.communicate.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        push("adb", "serial", "/a", "/sdcard/a")
+    proc.kill.assert_called_once()
+    proc.wait.assert_called_once()
+    assert proc not in adb_mod._active_transfers

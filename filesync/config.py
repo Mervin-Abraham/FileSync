@@ -94,7 +94,7 @@ def normalize_adb_input(text: str, exists=os.path.exists, isdir=os.path.isdir, p
     if drive and platform != "win32":
         # A Windows path typed inside WSL, e.g. C:\platform-tools -> /mnt/c/platform-tools
         cleaned = f"/mnt/{drive.group(1).lower()}/" + drive.group(2).replace("\\", "/")
-    if platform != "win32" and not isdir(cleaned) and not exists(cleaned) and exists(cleaned + ".exe"):
+    if not isdir(cleaned) and not exists(cleaned) and exists(cleaned + ".exe"):
         cleaned += ".exe"
     if isdir(cleaned):
         for name in (exe, "adb.exe"):

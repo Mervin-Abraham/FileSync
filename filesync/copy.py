@@ -23,6 +23,7 @@ from filesync.adb import (
     remote_size,
     remote_tree_bytes,
     run_shell,
+    terminate_active_transfers,
 )
 from filesync.manifest import (
     MANIFEST_NAME,
@@ -818,6 +819,9 @@ def _run_parallel_sync(
             stop.set()
             for future in futures:
                 future.cancel()
+            # Leaving the pool waits for running workers; end their adb processes
+            # first so a huge in-flight file does not delay the stop.
+            terminate_active_transfers()
             raise
 
 
@@ -880,30 +884,6 @@ def sync_directories(
     use_parallel = parallel_copy_supported(source, dest) and len(relpaths) > 1 and (auto_tune or jobs > 1)
     skip_dest_size_check = planned.get("copy_relpaths") is not None
     manifest_writer = ManifestWriter(dest, dest_manifest, mtp_manifest_dir, logger)
-
-    persist_every = 25
-    dirty = 0
-
-    def _persist_dest_manifest(force: bool = False) -> None:
-        nonlocal dirty
-        if not force and dirty < persist_every:
-            return
-        try:
-            if dest.kind == "local":
-                save_manifest(dest.path, dest_manifest)
-            else:
-                os.makedirs(mtp_manifest_dir, exist_ok=True)
-                save_manifest(mtp_manifest_dir, dest_manifest)
-            dirty = 0
-        except OSError as exc:
-            logger.exception("Failed to save manifest")
-            if force:
-                ui_warn(f"Could not save backup log: {exc}")
-
-    def _on_manifest_upsert(force: bool = False) -> None:
-        nonlocal dirty
-        dirty += 1
-        _persist_dest_manifest(force)
 
     counts = {
         "copied": 0,
@@ -1005,9 +985,9 @@ def sync_directories(
                             source_manifest=source_manifest,
                             skip_dest_size_check=skip_dest_size_check,
                             ensure_dirs=False if dest.kind == "local" else True,
-                            manifest_writer=None,
+                            manifest_writer=manifest_writer,
                             dest_manifest=dest_manifest,
-                            persist_dest_manifest=_on_manifest_upsert,
+                            persist_dest_manifest=None,
                             progress=progress,
                         )
                     except KeyboardInterrupt:
@@ -1039,10 +1019,7 @@ def sync_directories(
             ui_error(f"Error during sync: {exc}")
         finally:
             cleanup_stale_partials(dest, dest_prefix, adb)
-            if use_parallel:
-                manifest_writer.flush(force=True)
-            else:
-                _persist_dest_manifest(force=True)
+            manifest_writer.flush(force=True)
 
     counts["elapsed_seconds"] = time.perf_counter() - started
     return counts

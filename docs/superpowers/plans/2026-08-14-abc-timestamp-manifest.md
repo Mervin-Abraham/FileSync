@@ -1,5 +1,7 @@
 # A→B→C Timestamp Manifest Implementation Plan
 
+> **Historical plan.** The shipped code no longer hardcodes an ADB path: `filesync/adb.py` builds it from `ANDROID_HOME`, `%LOCALAPPDATA%` and OS defaults, and `.env` can set `ADB_PATH`. Snippets below show the original design.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Rebuild FileSync so any local/MTP hop copies bytes and restores original timestamps via `.filesync-manifest.json`, so old-phone → PC → new-phone looks like the files were always on C.

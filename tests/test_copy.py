@@ -767,16 +767,22 @@ def test_parallel_mtp_to_local_uses_concurrent_workers(tmp_path: Path, monkeypat
 
 
 def test_copy_bytes_reports_progress_from_size_watcher(tmp_path, monkeypatch):
+    import threading
+
     import filesync.copy as copy_mod
 
     seen = []
+    got_three = threading.Event()
     sizes = iter([10, 20, 30])
-    monkeypatch.setattr(copy_mod, "PROGRESS_POLL_SECONDS", 0.01)
-    watcher = copy_mod._SizeWatcher(lambda: next(sizes, 30), seen.append)
-    with watcher:
-        import time as _t
 
-        _t.sleep(0.15)
+    def record(value):
+        seen.append(value)
+        if len(seen) >= 3:
+            got_three.set()
+
+    monkeypatch.setattr(copy_mod, "PROGRESS_POLL_SECONDS", 0.01)
+    with copy_mod._SizeWatcher(lambda: next(sizes, 30), record):
+        assert got_three.wait(timeout=5)
     assert seen[:3] == [10, 20, 30]
 
 
