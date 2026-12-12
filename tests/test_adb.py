@@ -299,3 +299,16 @@ def test_windows_path_to_wsl():
 
     assert windows_path_to_wsl(r"C:\Users\me\adb.exe") == "/mnt/c/Users/me/adb.exe"
     assert windows_path_to_wsl("/usr/bin/adb") == "/usr/bin/adb"
+
+
+@patch("filesync.adb.subprocess.Popen")
+def test_transfer_kills_adb_when_interrupted(mock_popen):
+    from filesync import adb as adb_mod
+
+    proc = mock_popen.return_value
+    proc.communicate.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        push("adb", "serial", "/a", "/sdcard/a")
+    proc.kill.assert_called_once()
+    proc.wait.assert_called_once()
+    assert proc not in adb_mod._active_transfers

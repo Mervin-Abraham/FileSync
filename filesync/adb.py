@@ -243,6 +243,11 @@ def _run_transfer(argv: list[str]) -> None:
         _active_transfers.add(proc)
     try:
         stdout, stderr = proc.communicate()
+    except BaseException:
+        # Like subprocess.run: never leave adb running if we are interrupted (Ctrl+C).
+        proc.kill()
+        proc.wait()
+        raise
     finally:
         with _active_lock:
             _active_transfers.discard(proc)
