@@ -24,6 +24,7 @@ htmlcov/
 .ruff_cache/
 
 # FileSync runtime
+.env
 logs/
 .filesync-manifest.json
 

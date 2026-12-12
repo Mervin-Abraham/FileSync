@@ -250,3 +250,49 @@ def test_select_device_uses_number():
         choose=lambda _prompt: next(answers),
     )
     assert serial == "BBB"
+
+
+def test_prompt_local_directory_browse_unavailable_falls_back_to_menu(tmp_path):
+    from FileSync import prompt_local_directory
+
+    answers = iter(["1", "2", str(tmp_path)])
+    result = prompt_local_directory("source", ask=lambda _p: next(answers), browse=lambda _t: "")
+    assert result == str(tmp_path)
+
+
+def test_select_local_directory_without_tkinter_returns_empty(monkeypatch):
+    import builtins
+
+    import FileSync
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "tkinter":
+            raise ImportError("no tkinter")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert FileSync.select_local_directory("x") == ""
+
+
+def test_resolve_adb_or_prompt_saves_path(tmp_path, monkeypatch):
+    import FileSync
+
+    exe = tmp_path / "adb"
+    exe.write_text("")
+    env_file = tmp_path / ".env"
+    monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
+    monkeypatch.setattr(FileSync, "save_env_value", lambda k, v: __import__("filesync.config", fromlist=["x"]).save_env_value(k, v, str(env_file)))
+    monkeypatch.delenv("ADB_PATH", raising=False)
+    answers = iter([str(tmp_path / "bad"), str(tmp_path)])
+    result = FileSync.resolve_adb_or_prompt(ask=lambda _p: next(answers))
+    assert result == str(exe)
+    assert f"ADB_PATH={exe}" in env_file.read_text(encoding="utf-8")
+
+
+def test_resolve_adb_or_prompt_blank_cancels(monkeypatch):
+    import FileSync
+
+    monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
+    assert FileSync.resolve_adb_or_prompt(ask=lambda _p: "") is None

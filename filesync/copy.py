@@ -3,16 +3,32 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
+import shlex
 import shutil
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from typing import Callable
 
-from filesync.adb import ensure_remote_parent, list_remote_files, pull, push, remote_exists, remote_size, remote_tree_bytes
+from filesync.adb import (
+    ensure_remote_parent,
+    list_remote_files,
+    pull,
+    push,
+    remote_exists,
+    remove_remote,
+    rename_remote,
+    remote_size,
+    remote_tree_bytes,
+    run_shell,
+)
 from filesync.manifest import (
     MANIFEST_NAME,
     FileRecord,
     Manifest,
+    _replace_with_retry,
     empty_manifest,
     load_manifest,
     record_for,
@@ -28,7 +44,8 @@ from filesync.times import (
     write_android_times,
     write_local_times,
 )
-from filesync.ui import error as ui_error, sync_progress, warn as ui_warn
+from filesync.tuner import ADJUST_EVERY, AdaptiveLimiter, MIN_COPY_JOBS, copy_jobs_mode, probe_optimal_jobs
+from filesync.ui import error as ui_error, hint as ui_hint, sync_progress, warn as ui_warn
 
 
 @dataclass
@@ -146,35 +163,201 @@ def dest_prefix_for(source: Endpoint) -> str:
     return name
 
 
+PARTIAL_SUFFIX = ".filesync.partial"
+
+
+def _partial_path(path: str) -> str:
+    return path + PARTIAL_SUFFIX
+
+
+def _remove_if_exists(path: str) -> None:
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _verify_local_size(path: str, expected_size: int | None) -> None:
+    if expected_size is None or expected_size < 0:
+        return
+    actual = os.path.getsize(path)
+    if actual != expected_size:
+        raise OSError(f"size mismatch after copy: expected {expected_size}, got {actual}")
+
+
+def _verify_remote_size(adb: str, serial: str, remote: str, expected_size: int | None) -> None:
+    if expected_size is None or expected_size < 0:
+        return
+    actual = remote_size(adb, serial, remote)
+    if actual is None:
+        return
+    if actual != expected_size:
+        raise OSError(f"size mismatch after copy: expected {expected_size}, got {actual}")
+
+
+def _abort_if_stopped(stop: threading.Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise KeyboardInterrupt()
+
+
+def _cleanup_incomplete_transfer(dest: Endpoint, dest_relpath: str, adb: str | None) -> None:
+    if dest.kind == "local":
+        _remove_if_exists(_partial_path(_local_path(dest, dest_relpath)))
+        return
+    remote = _partial_path(_remote_path(dest.path, dest_relpath))
+    if adb and dest.device:
+        remove_remote(adb, dest.device, remote)
+
+
+def cleanup_stale_partials(dest: Endpoint, dest_prefix: str, adb: str | None) -> None:
+    """Remove leftover partial files after stop, disconnect, or crash."""
+    try:
+        if dest.kind == "local":
+            root = dest.path
+            if dest_prefix:
+                root = os.path.join(dest.path, *dest_prefix.split("/"))
+            if not os.path.isdir(root):
+                return
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for filename in filenames:
+                    if filename.endswith(PARTIAL_SUFFIX):
+                        _remove_if_exists(os.path.join(dirpath, filename))
+            return
+        if not adb or not dest.device:
+            return
+        root = _remote_path(dest.path, dest_prefix) if dest_prefix else dest.path.rstrip("/")
+        command = f"find {shlex.quote(root)} -type f -name '*{PARTIAL_SUFFIX}' -delete 2>/dev/null"
+        run_shell(adb, dest.device, ["sh", "-c", command])
+    except OSError:
+        pass
+
+
+PROGRESS_POLL_SECONDS = 1.0
+
+
+class _SizeWatcher:
+    """Poll a growing partial file and report its size while a transfer runs.
+
+    ``adb push``/``pull`` output is captured, so without this the dashboard
+    only learns about a file once it has fully finished (a single large file
+    shows 0 B and no speed until the very end).
+    """
+
+    def __init__(self, get_size: Callable[[], int | None], on_progress: Callable[[int], None] | None):
+        self._get_size = get_size
+        self._on_progress = on_progress
+        self._done = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self):
+        if self._on_progress is not None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._done.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        return False
+
+    def _run(self) -> None:
+        while not self._done.wait(PROGRESS_POLL_SECONDS):
+            try:
+                size = self._get_size()
+            except Exception:
+                continue
+            if size is not None and not self._done.is_set():
+                self._on_progress(size)
+
+
 def copy_bytes(
     source: Endpoint,
     dest: Endpoint,
     relpath: str,
     adb: str | None,
     dest_relpath: str | None = None,
+    ensure_dirs: bool = True,
+    expected_size: int | None = None,
+    stop: threading.Event | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> None:
+    """Copy file bytes without exposing a truncated file at the final path.
+
+    Data is written to a sibling ``*.filesync.partial`` path first. The
+    destination file is only replaced once the transfer completes and the
+    byte count matches the source. On failure, cancel, or disconnect the
+    partial file is removed and any previous good copy at the final path is
+    left untouched.
+    """
     dest_relpath = relpath if dest_relpath is None else dest_relpath
     if source.kind == "local" and dest.kind == "local":
         src_path = _local_path(source, relpath)
         dst_path = _local_path(dest, dest_relpath)
-        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-        shutil.copy2(src_path, dst_path)
+        partial = _partial_path(dst_path)
+        _remove_if_exists(partial)
+        try:
+            if ensure_dirs:
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            shutil.copy2(src_path, partial)
+            _abort_if_stopped(stop)
+            _verify_local_size(partial, expected_size)
+            _replace_with_retry(partial, dst_path)
+            partial = ""
+        except BaseException:
+            if partial:
+                _remove_if_exists(partial)
+            raise
     elif source.kind == "local" and dest.kind == "mtp":
         remote = _remote_path(dest.path, dest_relpath)
+        remote_partial = _partial_path(remote)
         ensure_remote_parent(adb, dest.device, remote)
-        push(adb, dest.device, _local_path(source, relpath), remote)
+        remove_remote(adb, dest.device, remote_partial)
+        try:
+            with _SizeWatcher(lambda: remote_size(adb, dest.device, remote_partial), on_progress):
+                push(adb, dest.device, _local_path(source, relpath), remote_partial)
+            _abort_if_stopped(stop)
+            _verify_remote_size(adb, dest.device, remote_partial, expected_size)
+            rename_remote(adb, dest.device, remote_partial, remote)
+        except BaseException:
+            remove_remote(adb, dest.device, remote_partial)
+            raise
     elif source.kind == "mtp" and dest.kind == "local":
         dst_path = _local_path(dest, dest_relpath)
-        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-        pull(adb, source.device, _remote_path(source.path, relpath), dst_path)
+        partial = _partial_path(dst_path)
+        _remove_if_exists(partial)
+        try:
+            if ensure_dirs:
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            with _SizeWatcher(lambda: os.path.getsize(partial), on_progress):
+                pull(adb, source.device, _remote_path(source.path, relpath), partial)
+            _abort_if_stopped(stop)
+            _verify_local_size(partial, expected_size)
+            _replace_with_retry(partial, dst_path)
+            partial = ""
+        except BaseException:
+            if partial:
+                _remove_if_exists(partial)
+            raise
     else:
         remote_dst = _remote_path(dest.path, dest_relpath)
+        remote_partial = _partial_path(remote_dst)
         ensure_remote_parent(adb, dest.device, remote_dst)
+        remove_remote(adb, dest.device, remote_partial)
         fd, tmp_path = tempfile.mkstemp()
         os.close(fd)
         try:
             pull(adb, source.device, _remote_path(source.path, relpath), tmp_path)
-            push(adb, dest.device, tmp_path, remote_dst)
+            _abort_if_stopped(stop)
+            _verify_local_size(tmp_path, expected_size)
+            push(adb, dest.device, tmp_path, remote_partial)
+            _abort_if_stopped(stop)
+            _verify_remote_size(adb, dest.device, remote_partial, expected_size)
+            rename_remote(adb, dest.device, remote_partial, remote_dst)
+        except BaseException:
+            remove_remote(adb, dest.device, remote_partial)
+            raise
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
@@ -198,6 +381,86 @@ def _same_endpoint(source: Endpoint, dest: Endpoint) -> bool:
 
 
 MTP_MANIFEST_DIR = "logs"
+DEFAULT_COPY_JOBS = 4
+MAX_COPY_JOBS = 8
+
+
+def resolve_copy_jobs(env: dict | None = None) -> int:
+    """Fixed worker count, or default when auto-tuning is enabled."""
+    fixed, _auto = copy_jobs_mode(env)
+    return fixed if fixed is not None else DEFAULT_COPY_JOBS
+
+
+def parallel_copy_supported(source: Endpoint, dest: Endpoint) -> bool:
+    return (source.kind == "mtp" and dest.kind == "local") or (
+        source.kind == "local" and dest.kind == "mtp"
+    )
+
+
+@dataclass
+class FileOutcome:
+    action: str
+    relpath: str
+    size: int = 0
+    elapsed: float = 0.0
+    error: str = ""
+
+
+class ManifestWriter:
+    """Thread-safe manifest upserts with batched persistence."""
+
+    def __init__(
+        self,
+        dest: Endpoint,
+        dest_manifest: Manifest,
+        mtp_manifest_dir: str,
+        logger,
+        persist_every: int = 25,
+    ):
+        self.dest = dest
+        self.dest_manifest = dest_manifest
+        self.mtp_manifest_dir = mtp_manifest_dir
+        self.logger = logger
+        self.persist_every = persist_every
+        self._dirty = 0
+        self._lock = threading.Lock()
+
+    def upsert(self, dest_relpath: str, record: FileRecord) -> None:
+        with self._lock:
+            upsert_file(self.dest_manifest, dest_relpath, record)
+            self._dirty += 1
+            if self._dirty >= self.persist_every:
+                self._persist_locked()
+
+    def flush(self, force: bool = False) -> None:
+        with self._lock:
+            if force or self._dirty:
+                self._persist_locked()
+
+    def _persist_locked(self) -> None:
+        try:
+            if self.dest.kind == "local":
+                save_manifest(self.dest.path, self.dest_manifest)
+            else:
+                os.makedirs(self.mtp_manifest_dir, exist_ok=True)
+                save_manifest(self.mtp_manifest_dir, self.dest_manifest)
+            self._dirty = 0
+        except OSError as exc:
+            self.logger.exception("Failed to save manifest")
+            ui_warn(f"Could not save backup log: {exc}")
+
+
+def _ensure_local_dest_dirs(dest: Endpoint, dest_prefix: str, relpaths: list[str]) -> None:
+    if dest.kind != "local":
+        return
+    seen: set[str] = set()
+    for relpath in relpaths:
+        dest_relpath = join_relpath(dest_prefix, relpath)
+        parent = os.path.dirname(_local_path(dest, dest_relpath))
+        if not parent or parent in seen:
+            continue
+        os.makedirs(parent, exist_ok=True)
+        seen.add(parent)
 
 
 def source_work_bytes(
@@ -302,6 +565,262 @@ def source_job_stats(
     }
 
 
+def _sync_one_file(
+    relpath: str,
+    *,
+    source: Endpoint,
+    dest: Endpoint,
+    adb: str | None,
+    dest_prefix: str,
+    source_manifest: Manifest | None,
+    skip_dest_size_check: bool,
+    ensure_dirs: bool,
+    manifest_writer: ManifestWriter | None,
+    dest_manifest: Manifest,
+    persist_dest_manifest: Callable[[bool], None] | None,
+    stop: threading.Event | None = None,
+    progress=None,
+) -> FileOutcome:
+    dest_relpath = join_relpath(dest_prefix, relpath)
+    try:
+        captured = capture_record(source, relpath, adb)
+        record = record_for(relpath, source_manifest, captured)
+
+        if not skip_dest_size_check and same_size(dest_size(dest, dest_relpath, adb), record.size):
+            if record.times_known:
+                try:
+                    apply_times(dest, dest_relpath, record, adb)
+                except Exception:
+                    pass
+                if manifest_writer is not None:
+                    manifest_writer.upsert(dest_relpath, record)
+                else:
+                    upsert_file(dest_manifest, dest_relpath, record)
+                    if persist_dest_manifest is not None:
+                        persist_dest_manifest(False)
+            return FileOutcome("skipped", relpath, record.size)
+
+        if progress is not None:
+            progress.update_file(relpath, record.size)
+
+        copy_started = time.perf_counter()
+        copy_bytes(
+            source,
+            dest,
+            relpath,
+            adb,
+            dest_relpath=dest_relpath,
+            ensure_dirs=ensure_dirs,
+            expected_size=record.size,
+            stop=stop,
+            on_progress=(lambda n: progress.update_progress(relpath, n)) if progress is not None else None,
+        )
+        elapsed = time.perf_counter() - copy_started
+
+        if dest.kind == "local":
+            dest_file = _local_path(dest, dest_relpath)
+            if os.path.isfile(dest_file):
+                record = replace(record, size=os.path.getsize(dest_file))
+
+        if record.times_known:
+            try:
+                apply_times(dest, dest_relpath, record, adb)
+            except Exception:
+                pass
+            if manifest_writer is not None:
+                manifest_writer.upsert(dest_relpath, record)
+            else:
+                upsert_file(dest_manifest, dest_relpath, record)
+                if persist_dest_manifest is not None:
+                    persist_dest_manifest(False)
+
+        return FileOutcome("copied", relpath, record.size, elapsed)
+    except Exception as exc:
+        _cleanup_incomplete_transfer(dest, dest_relpath, adb)
+        return FileOutcome("failed", relpath, error=str(exc))
+
+
+def _apply_outcome(
+    outcome: FileOutcome,
+    *,
+    progress,
+    counts: dict,
+    dest: Endpoint,
+    dest_prefix: str,
+    adb: str | None,
+    first_error: Callable[[str, str], None],
+    logger,
+) -> None:
+    relpath = outcome.relpath
+    if outcome.action == "skipped":
+        counts["skipped"] += 1
+        counts["skipped_bytes"] += outcome.size
+        progress.record_skip(outcome.size, relpath=relpath)
+        return
+    if outcome.action == "failed":
+        if outcome.error:
+            logger.error("Failed on %s: %s", relpath, outcome.error)
+        first_error(relpath, outcome.error or "copy failed")
+        counts["failed"] += 1
+        counts["failed_bytes"] += outcome.size
+        _cleanup_incomplete_transfer(dest, join_relpath(dest_prefix, relpath), adb)
+        progress.record_fail(outcome.size, relpath=relpath)
+        return
+    counts["copied"] += 1
+    counts["copied_bytes"] += outcome.size
+    progress.record_copy(relpath, outcome.size, outcome.elapsed)
+
+
+def _benchmark_parallel_batch(
+    relpaths: list[str],
+    jobs: int,
+    *,
+    source: Endpoint,
+    dest: Endpoint,
+    adb: str | None,
+    dest_prefix: str,
+    source_manifest: Manifest | None,
+    skip_dest_size_check: bool,
+    manifest_writer: ManifestWriter,
+    logger,
+    outcomes: list[FileOutcome] | None = None,
+) -> tuple[int, float, int]:
+    """Copy a batch quietly; return (copied_bytes, elapsed_seconds, failed_count).
+
+    These are real copies. Pass ``outcomes`` to collect every per-file result so
+    the caller can count them and avoid copying the same files again.
+    """
+    _ensure_local_dest_dirs(dest, dest_prefix, relpaths)
+    started = time.perf_counter()
+    copied_bytes = 0
+    failed = 0
+
+    def worker(relpath: str) -> FileOutcome:
+        return _sync_one_file(
+            relpath,
+            source=source,
+            dest=dest,
+            adb=adb,
+            dest_prefix=dest_prefix,
+            source_manifest=source_manifest,
+            skip_dest_size_check=skip_dest_size_check,
+            ensure_dirs=False,
+            manifest_writer=manifest_writer,
+            dest_manifest=manifest_writer.dest_manifest,
+            persist_dest_manifest=None,
+        )
+
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
+        futures = [executor.submit(worker, relpath) for relpath in relpaths]
+        for future in as_completed(futures):
+            outcome = future.result()
+            if outcomes is not None:
+                outcomes.append(outcome)
+            if outcome.action == "copied":
+                copied_bytes += outcome.size
+            elif outcome.action == "failed":
+                failed += 1
+    return copied_bytes, time.perf_counter() - started, failed
+
+
+def _run_parallel_sync(
+    relpaths: list[str],
+    *,
+    source: Endpoint,
+    dest: Endpoint,
+    adb: str | None,
+    dest_prefix: str,
+    source_manifest: Manifest | None,
+    skip_dest_size_check: bool,
+    jobs: int,
+    manifest_writer: ManifestWriter,
+    progress,
+    counts: dict,
+    first_error: Callable[[str, str], None],
+    logger,
+    dynamic: bool = False,
+) -> None:
+    _ensure_local_dest_dirs(dest, dest_prefix, relpaths)
+    stop = threading.Event()
+    limiter = AdaptiveLimiter(jobs, minimum=MIN_COPY_JOBS, maximum=MAX_COPY_JOBS) if dynamic else None
+    pool_workers = MAX_COPY_JOBS if dynamic else jobs
+    tune_completed = 0
+    tune_bytes = 0
+    tune_started = time.perf_counter()
+    prev_bps: float | None = None
+
+    def worker(relpath: str) -> FileOutcome:
+        if stop.is_set():
+            return FileOutcome("failed", relpath, error="stopped")
+        if limiter is not None:
+            limiter.acquire()
+        try:
+            return _sync_one_file(
+                relpath,
+                source=source,
+                dest=dest,
+                adb=adb,
+                dest_prefix=dest_prefix,
+                source_manifest=source_manifest,
+                skip_dest_size_check=skip_dest_size_check,
+                ensure_dirs=False,
+                manifest_writer=manifest_writer,
+                dest_manifest=manifest_writer.dest_manifest,
+                persist_dest_manifest=None,
+                stop=stop,
+                progress=progress,
+            )
+        except Exception as exc:
+            logger.exception("Failed to copy %s", relpath)
+            return FileOutcome("failed", relpath, error=str(exc))
+        finally:
+            if limiter is not None:
+                limiter.release()
+
+    def maybe_tune() -> None:
+        nonlocal tune_completed, tune_bytes, tune_started, prev_bps
+        if not dynamic or limiter is None or tune_completed < ADJUST_EVERY:
+            return
+        elapsed = time.perf_counter() - tune_started
+        if elapsed <= 0:
+            return
+        bps = tune_bytes / elapsed
+        if prev_bps is not None:
+            if bps > prev_bps * 1.08 and limiter.limit < MAX_COPY_JOBS:
+                limiter.set_limit(limiter.limit + 1)
+            elif bps < prev_bps * 0.92 and limiter.limit > MIN_COPY_JOBS:
+                limiter.set_limit(limiter.limit - 1)
+        prev_bps = bps
+        tune_completed = 0
+        tune_bytes = 0
+        tune_started = time.perf_counter()
+
+    with ThreadPoolExecutor(max_workers=pool_workers) as executor:
+        futures = {executor.submit(worker, relpath): relpath for relpath in relpaths}
+        try:
+            for future in as_completed(futures):
+                outcome = future.result()
+                _apply_outcome(
+                    outcome,
+                    progress=progress,
+                    counts=counts,
+                    dest=dest,
+                    dest_prefix=dest_prefix,
+                    adb=adb,
+                    first_error=first_error,
+                    logger=logger,
+                )
+                if dynamic and outcome.action == "copied":
+                    tune_completed += 1
+                    tune_bytes += outcome.size
+                    maybe_tune()
+        except KeyboardInterrupt:
+            stop.set()
+            for future in futures:
+                future.cancel()
+            raise
+
+
 def sync_directories(
     source: Endpoint,
     dest: Endpoint,
@@ -311,6 +830,7 @@ def sync_directories(
     dest_prefix: str = "",
     ignore_prefixes: list[str] | tuple[str, ...] = (),
     planned: dict | None = None,
+    copy_jobs: int | None = None,
 ) -> dict:
     if logger is None:
         logger = logging.getLogger("filesync")
@@ -350,6 +870,17 @@ def sync_directories(
     else:
         dest_manifest = empty_manifest({"kind": source.kind, "path": source.path, "device": source.device})
 
+    if copy_jobs is not None:
+        jobs = max(1, min(int(copy_jobs), MAX_COPY_JOBS))
+        auto_tune = False
+    else:
+        fixed_jobs, auto_tune = copy_jobs_mode()
+        jobs = fixed_jobs if fixed_jobs is not None else DEFAULT_COPY_JOBS
+
+    use_parallel = parallel_copy_supported(source, dest) and len(relpaths) > 1 and (auto_tune or jobs > 1)
+    skip_dest_size_check = planned.get("copy_relpaths") is not None
+    manifest_writer = ManifestWriter(dest, dest_manifest, mtp_manifest_dir, logger)
+
     persist_every = 25
     dirty = 0
 
@@ -368,6 +899,11 @@ def sync_directories(
             logger.exception("Failed to save manifest")
             if force:
                 ui_warn(f"Could not save backup log: {exc}")
+
+    def _on_manifest_upsert(force: bool = False) -> None:
+        nonlocal dirty
+        dirty += 1
+        _persist_dest_manifest(force)
 
     counts = {
         "copied": 0,
@@ -394,73 +930,106 @@ def sync_directories(
 
     with sync_progress(relpaths, total_bytes=total_bytes, copy_bytes=int(bytes_to_copy or 0)) as progress:
         try:
-            for relpath in progress:
-                try:
-                    captured = capture_record(source, relpath, adb)
-                except Exception as exc:
-                    logger.exception("Failed to capture record for %s", relpath)
-                    _first_error(relpath, str(exc))
-                    counts["failed"] += 1
-                    progress.record_fail(0)
-                    continue
+            if use_parallel:
+                dynamic = auto_tune
+                run_relpaths = relpaths
+                if auto_tune:
+                    ui_hint("Tuning parallel workers…")
+                    probe_outcomes: list[FileOutcome] = []
 
-                progress.update_file(relpath, captured.size)
-                record = record_for(relpath, source_manifest, captured)
-                dest_relpath = join_relpath(dest_prefix, relpath)
+                    def _probe_benchmark(batch: list[str], probe_jobs: int) -> tuple[int, float, int]:
+                        return _benchmark_parallel_batch(
+                            batch,
+                            probe_jobs,
+                            source=source,
+                            dest=dest,
+                            adb=adb,
+                            dest_prefix=dest_prefix,
+                            source_manifest=source_manifest,
+                            skip_dest_size_check=skip_dest_size_check,
+                            manifest_writer=manifest_writer,
+                            logger=logger,
+                            outcomes=probe_outcomes,
+                        )
 
-                if same_size(dest_size(dest, dest_relpath, adb), record.size):
-                    if record.times_known:
-                        try:
-                            apply_times(dest, dest_relpath, record, adb)
-                        except Exception:
-                            logger.exception("Failed to set times on %s", relpath)
-                            _first_error(relpath, "could not set timestamps")
-                        upsert_file(dest_manifest, dest_relpath, record)
-                        dirty += 1
-                        _persist_dest_manifest()
-                    counts["skipped"] += 1
-                    counts["skipped_bytes"] += record.size
-                    progress.record_skip(record.size)
-                    continue
+                    jobs = probe_optimal_jobs(relpaths, _probe_benchmark)
+                    # The probe copies real files. Count them now and leave them out
+                    # of the main run so they are not transferred a second time.
+                    # Failed probe files stay in the main run to be retried.
+                    probed: set[str] = set()
+                    for outcome in probe_outcomes:
+                        if outcome.action in ("copied", "skipped"):
+                            _apply_outcome(
+                                outcome,
+                                progress=progress,
+                                counts=counts,
+                                dest=dest,
+                                dest_prefix=dest_prefix,
+                                adb=adb,
+                                first_error=_first_error,
+                                logger=logger,
+                            )
+                            probed.add(outcome.relpath)
+                    run_relpaths = [relpath for relpath in relpaths if relpath not in probed]
+                    ui_hint(f"Using {jobs} parallel workers (auto).")
+                elif jobs > 1:
+                    ui_hint(f"Copying with {jobs} parallel workers (FILESYNC_JOBS).")
 
-                copy_started = time.perf_counter()
-                try:
-                    copy_bytes(source, dest, relpath, adb, dest_relpath=dest_relpath)
-                except KeyboardInterrupt:
-                    if dest.kind == "local":
-                        dest_file = _local_path(dest, dest_relpath)
-                        if os.path.exists(dest_file):
-                            os.remove(dest_file)
-                    raise
-                except Exception as exc:
-                    logger.exception("Failed to copy %s", relpath)
-                    _first_error(relpath, str(exc))
-                    counts["failed"] += 1
-                    counts["failed_bytes"] += record.size
-                    if dest.kind == "local":
-                        dest_file = _local_path(dest, dest_relpath)
-                        if os.path.exists(dest_file):
-                            os.remove(dest_file)
-                    progress.record_fail(record.size)
-                    continue
-
-                elapsed = time.perf_counter() - copy_started
+                _run_parallel_sync(
+                    run_relpaths,
+                    source=source,
+                    dest=dest,
+                    adb=adb,
+                    dest_prefix=dest_prefix,
+                    source_manifest=source_manifest,
+                    skip_dest_size_check=skip_dest_size_check,
+                    jobs=jobs,
+                    manifest_writer=manifest_writer,
+                    progress=progress,
+                    counts=counts,
+                    first_error=_first_error,
+                    logger=logger,
+                    dynamic=dynamic,
+                )
+            else:
                 if dest.kind == "local":
-                    dest_file = _local_path(dest, dest_relpath)
-                    if os.path.isfile(dest_file):
-                        record = replace(record, size=os.path.getsize(dest_file))
-
-                if record.times_known:
+                    _ensure_local_dest_dirs(dest, dest_prefix, relpaths)
+                for relpath in progress:
                     try:
-                        apply_times(dest, dest_relpath, record, adb)
-                    except Exception:
-                        logger.exception("Failed to set times on %s after copy", relpath)
-                    upsert_file(dest_manifest, dest_relpath, record)
-                    dirty += 1
-                    _persist_dest_manifest()
-                counts["copied"] += 1
-                counts["copied_bytes"] += record.size
-                progress.record_copy(relpath, record.size, elapsed)
+                        outcome = _sync_one_file(
+                            relpath,
+                            source=source,
+                            dest=dest,
+                            adb=adb,
+                            dest_prefix=dest_prefix,
+                            source_manifest=source_manifest,
+                            skip_dest_size_check=skip_dest_size_check,
+                            ensure_dirs=False if dest.kind == "local" else True,
+                            manifest_writer=None,
+                            dest_manifest=dest_manifest,
+                            persist_dest_manifest=_on_manifest_upsert,
+                            progress=progress,
+                        )
+                    except KeyboardInterrupt:
+                        _cleanup_incomplete_transfer(dest, join_relpath(dest_prefix, relpath), adb)
+                        raise
+                    except Exception as exc:
+                        logger.exception("Failed to copy %s", relpath)
+                        _first_error(relpath, str(exc))
+                        counts["failed"] += 1
+                        progress.record_fail(0, relpath=relpath)
+                        continue
+
+                    _apply_outcome(
+                        outcome,
+                        progress=progress,
+                        counts=counts,
+                        dest=dest,
+                        dest_prefix=dest_prefix,
+                        adb=adb,
+                        first_error=_first_error,
+                        logger=logger,
+                    )
         except KeyboardInterrupt:
             counts["stopped"] = True
             ui_warn("Stopped.")
@@ -469,7 +1038,11 @@ def sync_directories(
             logger.exception("Error during sync")
             ui_error(f"Error during sync: {exc}")
         finally:
-            _persist_dest_manifest(force=True)
+            cleanup_stale_partials(dest, dest_prefix, adb)
+            if use_parallel:
+                manifest_writer.flush(force=True)
+            else:
+                _persist_dest_manifest(force=True)
 
     counts["elapsed_seconds"] = time.perf_counter() - started
     return counts

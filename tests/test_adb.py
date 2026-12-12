@@ -4,8 +4,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from filesync.adb import (
-    DEFAULT_ADB_PATH,
     build_shell_command,
+    default_adb_path,
     ensure_remote_parent,
     list_files_from_find,
     list_remote_files,
@@ -26,13 +26,21 @@ def test_resolve_prefers_env(tmp_path):
     assert path == str(fake)
 
 
+def test_default_adb_path_uses_localappdata():
+    path = default_adb_path({"LOCALAPPDATA": r"D:\Local"})
+    assert path == r"D:\Local\Android\Sdk\platform-tools\adb.exe"
+
+
+def test_default_adb_path_falls_back_to_userprofile():
+    path = default_adb_path({"USERPROFILE": r"C:\Users\someone"})
+    assert path == r"C:\Users\someone\AppData\Local\Android\Sdk\platform-tools\adb.exe"
+
+
 def test_resolve_uses_default_when_present():
-    path = resolve_adb_path(
-        env={},
-        exists=lambda p: p == DEFAULT_ADB_PATH,
-        which=lambda _: None,
-    )
-    assert path == DEFAULT_ADB_PATH
+    env = {"LOCALAPPDATA": r"D:\Local"}
+    expected = default_adb_path(env)
+    path = resolve_adb_path(env=env, exists=lambda p: p == expected, which=lambda _: None, platform="win32")
+    assert path == expected
 
 
 def test_resolve_raises_when_missing():
@@ -164,3 +172,91 @@ def test_remote_tree_bytes_parses_du_sk(mock_run_shell):
     from filesync.adb import remote_tree_bytes
 
     assert remote_tree_bytes("adb", "serial", "/sdcard/DCIM") == 4096 * 1024
+
+
+def test_default_candidates_linux_and_android_home():
+    from filesync.adb import default_adb_candidates
+
+    env = {"HOME": "/home/u", "ANDROID_HOME": "/opt/sdk"}
+    assert default_adb_candidates(env, platform="linux", wsl=False) == [
+        "/opt/sdk/platform-tools/adb",
+        "/home/u/Android/Sdk/platform-tools/adb",
+    ]
+
+
+def test_default_candidates_macos():
+    from filesync.adb import default_adb_candidates
+
+    assert default_adb_candidates({"HOME": "/Users/u"}, platform="darwin", wsl=False) == [
+        "/Users/u/Library/Android/sdk/platform-tools/adb"
+    ]
+
+
+def test_default_candidates_windows_uses_exe():
+    from filesync.adb import default_adb_candidates
+
+    out = default_adb_candidates({"LOCALAPPDATA": r"D:\L", "ANDROID_SDK_ROOT": r"D:\sdk"}, platform="win32")
+    assert out == [r"D:\sdk\platform-tools\adb.exe", r"D:\L\Android\Sdk\platform-tools\adb.exe"]
+
+
+def test_resolve_falls_back_to_path_on_linux():
+    path = resolve_adb_path(
+        env={"HOME": "/home/u"},
+        exists=lambda _p: False,
+        which=lambda _: "/usr/bin/adb",
+        platform="linux",
+        wsl=False,
+    )
+    assert path == "/usr/bin/adb"
+
+
+def test_wsl_prefers_windows_adb_exe():
+    from filesync.adb import default_adb_candidates
+
+    out = default_adb_candidates(
+        {"HOME": "/home/u"},
+        platform="linux",
+        wsl=True,
+        globber=lambda _p: ["/mnt/c/Users/x/AppData/Local/Android/Sdk/platform-tools/adb.exe"],
+    )
+    assert out[0].endswith("/adb.exe")
+    assert out[-1] == "/home/u/Android/Sdk/platform-tools/adb"
+
+
+def test_resolve_wsl_uses_adb_exe_from_path():
+    path = resolve_adb_path(
+        env={"HOME": "/h"},
+        exists=lambda _p: False,
+        which=lambda name: {"adb.exe": "/mnt/c/x/adb.exe", "adb": "/usr/bin/adb"}.get(name),
+        platform="linux",
+        wsl=True,
+        globber=lambda _p: [],
+    )
+    assert path == "/mnt/c/x/adb.exe"
+
+
+def test_local_path_for_adb_converts_only_for_exe_under_wsl():
+    from filesync.adb import local_path_for_adb
+
+    conv = lambda p: "C:\\" + p.removeprefix("/mnt/c/").replace("/", "\\")
+    assert local_path_for_adb("/usr/bin/adb", "/mnt/c/a/b.mkv", convert=conv) == "/mnt/c/a/b.mkv"
+    assert local_path_for_adb("/mnt/c/x/adb.exe", "/mnt/c/a/b.mkv", convert=conv) == "C:\\a\\b.mkv"
+
+
+def test_push_passes_converted_path(monkeypatch):
+    import filesync.adb as adb_mod
+
+    calls = []
+    monkeypatch.setattr(adb_mod, "_run_transfer", lambda argv: calls.append(argv))
+    monkeypatch.setattr(adb_mod, "local_path_for_adb", lambda adb, p, convert=None: "CONVERTED")
+    adb_mod.push("adb", "S", "/mnt/c/f.bin", "/sdcard/f.bin")
+    adb_mod.pull("adb", "S", "/sdcard/f.bin", "/mnt/c/g.bin")
+    assert calls[0] == ["adb", "-s", "S", "push", "CONVERTED", "/sdcard/f.bin"]
+    assert calls[1] == ["adb", "-s", "S", "pull", "/sdcard/f.bin", "CONVERTED"]
+
+
+def test_windows_path_to_wsl():
+    from filesync.adb import windows_path_to_wsl
+
+    assert windows_path_to_wsl(r"C:\Users\me\adb.exe") == "/mnt/c/Users/me/adb.exe"
+    assert windows_path_to_wsl("/usr/bin/adb") == "/usr/bin/adb"
