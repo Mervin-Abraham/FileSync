@@ -786,3 +786,36 @@ def test_size_watcher_without_callback_starts_no_thread():
     watcher = copy_mod._SizeWatcher(lambda: 1, None)
     with watcher:
         assert watcher._thread is None
+
+
+def test_tuning_probe_files_are_not_copied_twice(tmp_path, monkeypatch):
+    import collections
+
+    import filesync.copy as copy_mod
+
+    calls = collections.Counter()
+    monkeypatch.delenv("FILESYNC_JOBS", raising=False)
+    monkeypatch.setattr(
+        copy_mod, "copy_bytes", lambda source, dest, relpath, adb, dest_relpath=None, **kw: calls.update([relpath])
+    )
+    monkeypatch.setattr(copy_mod, "apply_times", lambda *a, **k: None)
+    monkeypatch.setattr(copy_mod, "cleanup_stale_partials", lambda *a, **k: None)
+    monkeypatch.setattr(copy_mod, "ensure_remote_parent", lambda *a, **k: None)
+
+    names = [f"f{i:02d}.bin" for i in range(40)]
+    for name in names:
+        (tmp_path / name).write_bytes(b"x" * 1000)
+    planned = {"copy_relpaths": names, "relpaths": names, "bytes": 40000, "copy_bytes": 40000}
+    result = sync_directories(
+        Endpoint("local", str(tmp_path)),
+        Endpoint("mtp", "/sdcard/T", "SER"),
+        "adb",
+        None,
+        mtp_manifest_dir=str(tmp_path / "m"),
+        planned=planned,
+    )
+    assert result["copied"] == 40
+    assert result["failed"] == 0
+    assert result["copied_bytes"] == 40000
+    assert set(calls) == set(names)
+    assert max(calls.values()) == 1

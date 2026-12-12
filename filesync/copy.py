@@ -683,8 +683,13 @@ def _benchmark_parallel_batch(
     skip_dest_size_check: bool,
     manifest_writer: ManifestWriter,
     logger,
+    outcomes: list[FileOutcome] | None = None,
 ) -> tuple[int, float, int]:
-    """Copy a batch quietly; return (copied_bytes, elapsed_seconds, failed_count)."""
+    """Copy a batch quietly; return (copied_bytes, elapsed_seconds, failed_count).
+
+    These are real copies. Pass ``outcomes`` to collect every per-file result so
+    the caller can count them and avoid copying the same files again.
+    """
     _ensure_local_dest_dirs(dest, dest_prefix, relpaths)
     started = time.perf_counter()
     copied_bytes = 0
@@ -709,6 +714,8 @@ def _benchmark_parallel_batch(
         futures = [executor.submit(worker, relpath) for relpath in relpaths]
         for future in as_completed(futures):
             outcome = future.result()
+            if outcomes is not None:
+                outcomes.append(outcome)
             if outcome.action == "copied":
                 copied_bytes += outcome.size
             elif outcome.action == "failed":
@@ -925,8 +932,10 @@ def sync_directories(
         try:
             if use_parallel:
                 dynamic = auto_tune
+                run_relpaths = relpaths
                 if auto_tune:
                     ui_hint("Tuning parallel workers…")
+                    probe_outcomes: list[FileOutcome] = []
 
                     def _probe_benchmark(batch: list[str], probe_jobs: int) -> tuple[int, float, int]:
                         return _benchmark_parallel_batch(
@@ -940,15 +949,34 @@ def sync_directories(
                             skip_dest_size_check=skip_dest_size_check,
                             manifest_writer=manifest_writer,
                             logger=logger,
+                            outcomes=probe_outcomes,
                         )
 
                     jobs = probe_optimal_jobs(relpaths, _probe_benchmark)
+                    # The probe copies real files. Count them now and leave them out
+                    # of the main run so they are not transferred a second time.
+                    # Failed probe files stay in the main run to be retried.
+                    probed: set[str] = set()
+                    for outcome in probe_outcomes:
+                        if outcome.action in ("copied", "skipped"):
+                            _apply_outcome(
+                                outcome,
+                                progress=progress,
+                                counts=counts,
+                                dest=dest,
+                                dest_prefix=dest_prefix,
+                                adb=adb,
+                                first_error=_first_error,
+                                logger=logger,
+                            )
+                            probed.add(outcome.relpath)
+                    run_relpaths = [relpath for relpath in relpaths if relpath not in probed]
                     ui_hint(f"Using {jobs} parallel workers (auto).")
                 elif jobs > 1:
                     ui_hint(f"Copying with {jobs} parallel workers (FILESYNC_JOBS).")
 
                 _run_parallel_sync(
-                    relpaths,
+                    run_relpaths,
                     source=source,
                     dest=dest,
                     adb=adb,
