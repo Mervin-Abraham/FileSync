@@ -30,12 +30,14 @@ def test_save_env_value_creates_updates_and_quotes(tmp_path):
 
 
 def test_normalize_adb_input_file_and_folder(tmp_path):
-    exe = tmp_path / "adb"
+    import sys
+
+    exe = tmp_path / ("adb.exe" if sys.platform == "win32" else "adb")
     exe.write_text("")
-    assert normalize_adb_input(str(exe), platform="linux") == str(exe)
-    assert normalize_adb_input(f'"{tmp_path}"', platform="linux") == str(exe)
-    assert normalize_adb_input(str(tmp_path / "missing"), platform="linux") is None
-    assert normalize_adb_input("", platform="linux") is None
+    assert normalize_adb_input(str(exe)) == str(exe)
+    assert normalize_adb_input(f'"{tmp_path}"') == str(exe)
+    assert normalize_adb_input(str(tmp_path / "missing")) is None
+    assert normalize_adb_input("") is None
 
 
 def test_normalize_adb_input_windows_path_inside_wsl(tmp_path, monkeypatch):
@@ -47,3 +49,9 @@ def test_normalize_adb_input_windows_path_inside_wsl(tmp_path, monkeypatch):
 
     out = normalize_adb_input(r"C:\platform-tools\adb", exists=fake_exists, isdir=lambda p: False, platform="linux")
     assert out == "/mnt/c/platform-tools/adb.exe"
+
+
+def test_normalize_adb_input_adds_exe_on_windows(tmp_path):
+    exe = tmp_path / "adb.exe"
+    exe.write_text("")
+    assert normalize_adb_input(str(tmp_path / "adb"), platform="win32") == str(exe)

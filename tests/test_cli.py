@@ -279,7 +279,9 @@ def test_select_local_directory_without_tkinter_returns_empty(monkeypatch):
 def test_resolve_adb_or_prompt_saves_path(tmp_path, monkeypatch):
     import FileSync
 
-    exe = tmp_path / "adb"
+    import sys
+
+    exe = tmp_path / ("adb.exe" if sys.platform == "win32" else "adb")
     exe.write_text("")
     env_file = tmp_path / ".env"
     monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))

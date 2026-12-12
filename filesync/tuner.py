@@ -21,7 +21,7 @@ def copy_jobs_mode(env: dict | None = None) -> tuple[int | None, bool]:
     """
     import os
 
-    from filesync.copy import DEFAULT_COPY_JOBS, MAX_COPY_JOBS
+    from filesync.copy import MAX_COPY_JOBS
 
     env = os.environ if env is None else env
     raw = (env.get("FILESYNC_JOBS") or "").strip().lower()

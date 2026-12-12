@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 
 from filesync.paths import normalize_relpath
 from filesync.sizes import parse_du_sk
@@ -88,14 +89,15 @@ def windows_path_to_wsl(path: str) -> str:
     return f"/mnt/{match.group(1).lower()}/" + match.group(2).replace("\\", "/")
 
 
-def _needs_windows_paths(adb: str) -> bool:
+def _needs_windows_paths(adb: str, host_is_windows: bool | None = None) -> bool:
     """A Windows ``adb.exe`` launched from WSL needs Windows-style local paths."""
-    return os.name != "nt" and (adb or "").lower().endswith(".exe")
+    host_is_windows = os.name == "nt" if host_is_windows is None else host_is_windows
+    return not host_is_windows and (adb or "").lower().endswith(".exe")
 
 
-def local_path_for_adb(adb: str, path: str, convert=None) -> str:
+def local_path_for_adb(adb: str, path: str, convert=None, host_is_windows: bool | None = None) -> str:
     """Local file path in the form ``adb`` expects (``wslpath -w`` for adb.exe under WSL)."""
-    if not _needs_windows_paths(adb):
+    if not _needs_windows_paths(adb, host_is_windows):
         return path
     if convert is None:
         def convert(value: str) -> str:
@@ -209,16 +211,43 @@ def ensure_remote_parent(adb: str, serial: str, remote_file: str) -> None:
     run_shell(adb, serial, build_shell_command("mkdir", "-p", parent))
 
 
+_active_transfers: set[subprocess.Popen] = set()
+_active_lock = threading.Lock()
+
+
+def terminate_active_transfers() -> None:
+    """Kill every running ``adb push``/``pull`` so a cancelled copy stops promptly."""
+    with _active_lock:
+        procs = list(_active_transfers)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
 def _run_transfer(argv: list[str]) -> None:
-    """Run adb push/pull without printing raw byte counts to the console."""
-    subprocess.run(
+    """Run adb push/pull without printing raw byte counts to the console.
+
+    The process is tracked so ``terminate_active_transfers`` can stop it on Ctrl+C.
+    """
+    proc = subprocess.Popen(
         argv,
-        check=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
+    with _active_lock:
+        _active_transfers.add(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        with _active_lock:
+            _active_transfers.discard(proc)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, argv, output=stdout, stderr=stderr)
 
 
 def push(adb: str, serial: str, local: str, remote: str) -> None:
