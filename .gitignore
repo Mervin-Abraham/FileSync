@@ -27,6 +27,7 @@ htmlcov/
 .env
 logs/
 .filesync-manifest.json
+.filesync-state.json
 
 # Local agent scratch (not the docs/superpowers specs)
 .superpowers/

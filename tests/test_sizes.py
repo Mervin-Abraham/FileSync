@@ -88,3 +88,10 @@ def test_parse_stat_sizes_keeps_names_with_spaces_and_drops_paths():
 
     out = "1048576 /sdcard/Movies/My Film (2020).mkv\n  300 /sdcard/Movies/a.txt\nnot a stat line\nDCIM/\n"
     assert parse_stat_sizes(out) == [("My Film (2020).mkv", 1048576), ("a.txt", 300)]
+
+
+def test_parse_stat_paths_keeps_spaces_in_names():
+    from filesync.sizes import parse_stat_paths
+
+    out = "12 /sdcard/M/Dune꞉ Prophecy (2024)/S01 - Part 1.mkv\nnoise\n5 /sdcard/M/a.mp4\n"
+    assert parse_stat_paths(out) == [("/sdcard/M/Dune꞉ Prophecy (2024)/S01 - Part 1.mkv", 12), ("/sdcard/M/a.mp4", 5)]

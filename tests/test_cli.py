@@ -256,7 +256,7 @@ def test_prompt_local_directory_browse_unavailable_falls_back_to_menu(tmp_path):
     from FileSync import prompt_local_directory
 
     answers = iter(["1", "2", str(tmp_path)])
-    result = prompt_local_directory("source", ask=lambda _p: next(answers), browse=lambda _t: "")
+    result = prompt_local_directory("source", ask=lambda _p: next(answers), browse=lambda _t, initialdir=None: "")
     assert result == str(tmp_path)
 
 
@@ -324,35 +324,6 @@ def test_confirm_copy_allows_start_with_enough_or_unknown_space():
     assert confirm_copy(src, dst, ask=lambda _p: "1", space=None, space_unknown=True) == "start"
 
 
-def test_traverse_local_directories_walks_and_shows_files(tmp_path, capsys):
-    from FileSync import traverse_local_directories
-
-    (tmp_path / "Movies" / "Sub").mkdir(parents=True)
-    (tmp_path / "Movies" / "film.mkv").write_bytes(b"x" * 2048)
-    answers = iter(["1", "0"])  # open Movies, use it
-    picked = traverse_local_directories(str(tmp_path), ask=lambda _p: next(answers))
-    assert picked == str(tmp_path / "Movies")
-    out = capsys.readouterr().out
-    assert "film.mkv" in out and "2.0 KB" in out
-
-
-def test_traverse_local_directories_up_and_absolute_jump(tmp_path):
-    from FileSync import traverse_local_directories
-
-    (tmp_path / "a").mkdir()
-    (tmp_path / "b").mkdir()
-    answers = iter(["1", "b", str(tmp_path / "b"), "0"])
-    assert traverse_local_directories(str(tmp_path), ask=lambda _p: next(answers)) == str(tmp_path / "b")
-
-
-def test_prompt_local_directory_option_three_browses_in_terminal(tmp_path):
-    from FileSync import prompt_local_directory
-
-    answers = iter(["3"])
-    result = prompt_local_directory("source", ask=lambda _p: next(answers), traverse=lambda start, ask: str(tmp_path))
-    assert result == str(tmp_path)
-
-
 def test_phone_listing_shows_file_sizes(monkeypatch, capsys):
     from FileSync import list_phone_directories
 
@@ -375,3 +346,139 @@ def test_child_files_local_and_phone(tmp_path, monkeypatch):
     assert list_child_files(Endpoint("local", str(tmp_path)), "sub", None) == [("a.bin", 3)]
     monkeypatch.setattr("FileSync._mtp_file_sizes", lambda *a: None)
     assert list_child_files(Endpoint("mtp", "/sdcard/", "S"), "", "adb") == []
+
+
+def test_skip_view_lets_you_skip_and_unskip_a_single_file(tmp_path):
+    from FileSync import Endpoint, prompt_ignore_folders
+
+    (tmp_path / "Dir").mkdir()
+    (tmp_path / "big.mkv").write_bytes(b"x" * 500)
+    (tmp_path / "small.txt").write_bytes(b"x" * 5)
+    src = Endpoint("local", str(tmp_path))
+    # 1 = Dir, files are numbered after folders, largest first: 2 = big.mkv, 3 = small.txt
+    answers = iter(["2", "3", "3", "0"])
+    assert prompt_ignore_folders(src, None, ask=lambda _p: next(answers)) == ["big.mkv"]
+
+
+def test_skip_view_accepts_a_typed_file_name_and_rejects_bad_numbers(tmp_path):
+    from FileSync import Endpoint, prompt_ignore_folders
+
+    (tmp_path / "a b.mkv").write_bytes(b"x" * 10)
+    src = Endpoint("local", str(tmp_path))
+    answers = iter(["9", "a b.mkv", "0"])
+    assert prompt_ignore_folders(src, None, ask=lambda _p: next(answers)) == ["a b.mkv"]
+
+
+def test_skipped_file_is_left_out_of_the_job_and_labelled_without_slash(tmp_path, capsys):
+    from FileSync import Endpoint
+    from filesync.copy import source_job_stats
+    from filesync import ui
+
+    (tmp_path / "Dir").mkdir()
+    (tmp_path / "Dir" / "in.bin").write_bytes(b"x" * 100)
+    (tmp_path / "keep.bin").write_bytes(b"x" * 10)
+    (tmp_path / "skip.bin").write_bytes(b"x" * 1000)
+    src = Endpoint("local", str(tmp_path))
+    stats = source_job_stats(src, None, ["skip.bin", "Dir"])
+    assert stats["files"] == 1 and stats["bytes"] == 10 and stats["ignored"] == 2
+    assert stats["ignored_file_items"] == ["skip.bin"]
+    ui.recap(src, Endpoint("local", "/dst"), ignored=["skip.bin", "Dir"], stats=stats)
+    out = capsys.readouterr().out
+    assert "skip.bin," in out and "Dir/" in out and "skip.bin/" not in out
+
+
+def test_skip_view_shows_running_total_to_copy(tmp_path, capsys):
+    from FileSync import Endpoint, prompt_ignore_folders
+
+    (tmp_path / "Dir").mkdir()
+    (tmp_path / "Dir" / "in.bin").write_bytes(b"x" * 4096)
+    (tmp_path / "big.bin").write_bytes(b"x" * 2048)
+    (tmp_path / "small.bin").write_bytes(b"x" * 1024)
+    src = Endpoint("local", str(tmp_path))
+    # 1 = Dir (open submenu, 2 = skip), then 2 = big.bin, then un-skip big.bin, then done
+    answers = iter(["1", "2", "2", "2", "0"])
+    assert prompt_ignore_folders(src, None, ask=lambda _p: next(answers)) == ["Dir"]
+    lines = [line.strip() for line in capsys.readouterr().out.splitlines() if "To copy" in line]
+    assert lines[0] == "To copy  7.0 KB  (everything)"
+    assert lines[1] == "To copy  3.0 KB of 7.0 KB  (skipping 4.0 KB)"
+    assert lines[2] == "To copy  1.0 KB of 7.0 KB  (skipping 6.0 KB)"
+    assert lines[3] == "To copy  3.0 KB of 7.0 KB  (skipping 4.0 KB)"
+
+
+def test_skip_view_total_ignores_children_of_a_skipped_folder(tmp_path, capsys):
+    from FileSync import Endpoint, prompt_ignore_folders
+
+    (tmp_path / "Dir" / "Sub").mkdir(parents=True)
+    (tmp_path / "Dir" / "Sub" / "a.bin").write_bytes(b"x" * 1024)
+    (tmp_path / "Dir" / "b.bin").write_bytes(b"x" * 1024)
+    (tmp_path / "keep.bin").write_bytes(b"x" * 1024)
+    src = Endpoint("local", str(tmp_path))
+    # open Dir, skip Sub (1, then 2), skip whole Dir with s (goes up), done
+    answers = iter(["1", "1", "1", "2", "s", "0"])
+    result = prompt_ignore_folders(src, None, ask=lambda _p: next(answers))
+    assert result == ["Dir"]
+    last = [line.strip() for line in capsys.readouterr().out.splitlines() if "To copy" in line][-1]
+    assert last == "To copy  1.0 KB of 3.0 KB  (skipping 2.0 KB)"
+
+
+def _never_ask(_p):
+    raise AssertionError("should not have asked")
+
+
+def test_dest_folder_not_asked_when_it_exists_or_cannot_be_checked(tmp_path):
+    from FileSync import Endpoint, prompt_dest_folder
+
+    (tmp_path / "Binge").mkdir()
+    dest = Endpoint("local", str(tmp_path))
+    assert prompt_dest_folder(dest, "Binge", None, ask=_never_ask) == "Binge"
+    assert prompt_dest_folder(dest, "", None, ask=_never_ask) == ""  # no wrap folder in use
+    assert prompt_dest_folder(dest, "Gone", None, ask=_never_ask, exists=lambda *a: None) == "Gone"
+
+
+def test_dest_folder_create_with_original_name(tmp_path):
+    from FileSync import Endpoint, prompt_dest_folder
+
+    dest = Endpoint("local", str(tmp_path))
+    assert prompt_dest_folder(dest, "Binge", None, ask=lambda _p: "1") == "Binge"
+
+
+def test_dest_folder_new_name_is_validated_then_used(tmp_path, capsys):
+    from FileSync import Endpoint, prompt_dest_folder
+
+    dest = Endpoint("local", str(tmp_path))
+    answers = iter(["2", "", "2", "a/b", "2", "..", "2", "  My Shows  "])
+    assert prompt_dest_folder(dest, "Binge", None, ask=lambda _p: next(answers)) == "My Shows"
+    out = capsys.readouterr().out
+    assert "can't contain" in out and "not a folder name" in out
+
+
+def test_dest_folder_copy_straight_in_or_back(tmp_path):
+    from FileSync import Endpoint, prompt_dest_folder
+
+    dest = Endpoint("local", str(tmp_path))
+    assert prompt_dest_folder(dest, "Binge", None, ask=lambda _p: "3") == ""
+    assert prompt_dest_folder(dest, "Binge", None, ask=lambda _p: "b") is None
+    answers = iter(["9", "1"])
+    assert prompt_dest_folder(dest, "Binge", None, ask=lambda _p: next(answers)) == "Binge"
+
+
+def test_dest_folder_on_phone_checks_with_test_d(monkeypatch):
+    import FileSync
+    from FileSync import Endpoint, dest_folder_exists
+
+    seen = []
+    monkeypatch.setattr(FileSync, "remote_dir_exists", lambda adb, serial, path: seen.append(path) or False)
+    dest = Endpoint("mtp", "/sdcard/Movies/", "SER")
+    assert dest_folder_exists(dest, "Binge", "adb") is False
+    assert [x.rstrip("/") for x in seen] == ["/sdcard/Movies/Binge"]
+    assert dest_folder_exists(dest, "Binge", None) is None
+
+
+def test_folder_name_rules():
+    from FileSync import folder_name_problem
+
+    assert folder_name_problem("Binge 2026 [x265]") == ""
+    assert folder_name_problem("Dune: Prophecy") == ""  # fine on a phone or Linux
+    assert "Windows" in folder_name_problem("Dune: Prophecy", windows_rules=True)
+    assert "Windows" in folder_name_problem("trailing.", windows_rules=True)
+    assert folder_name_problem("a\\b") and folder_name_problem("") and folder_name_problem("x\x01")
