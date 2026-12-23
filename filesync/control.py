@@ -12,7 +12,14 @@ import sys
 import threading
 from collections.abc import Callable
 
-POLL_SECONDS = 0.2
+from filesync import settings
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import select
+    import termios
+    import tty
 
 
 class TransferControl:
@@ -30,10 +37,6 @@ class TransferControl:
     @property
     def paused(self) -> bool:
         return self._paused.is_set()
-
-    @property
-    def resume_requested(self) -> bool:
-        return self._resume.is_set()
 
     def pause(self) -> None:
         if self._paused.is_set():
@@ -55,7 +58,7 @@ class TransferControl:
 
     def wait_for_resume(self) -> None:
         """Block until a resume is requested. Polls so Ctrl+C still gets through."""
-        while not self._resume.wait(POLL_SECONDS):
+        while not self._resume.wait(settings.KEY_POLL_SECONDS):
             pass
 
     def finish_resume(self) -> None:
@@ -68,38 +71,6 @@ class TransferControl:
 
 
 control = TransferControl()
-
-
-def _read_key_posix(stop: threading.Event, on_key: Callable[[str], None]) -> None:
-    import select
-    import termios
-    import tty
-
-    fd = sys.stdin.fileno()
-    try:
-        saved = termios.tcgetattr(fd)
-    except termios.error:
-        return
-    try:
-        tty.setcbreak(fd)  # keys arrive at once; Ctrl+C still works
-        while not stop.is_set():
-            ready, _w, _x = select.select([fd], [], [], POLL_SECONDS)
-            if ready:
-                data = os.read(fd, 32)
-                if not data:
-                    return
-                for char in data.decode("utf-8", "ignore"):
-                    on_key(char)
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-
-
-def _read_key_windows(stop: threading.Event, on_key: Callable[[str], None]) -> None:
-    import msvcrt
-
-    while not stop.wait(POLL_SECONDS):
-        while msvcrt.kbhit():
-            on_key(msvcrt.getwch())
 
 
 class KeyListener:
@@ -115,6 +86,31 @@ class KeyListener:
         if char.lower() == "p":
             self._target.toggle()
 
+    def _listen(self) -> None:
+        """Feed typed keys to ``on_key`` until stopped (runs on its own thread)."""
+        if os.name == "nt":
+            while not self._stop.wait(settings.KEY_POLL_SECONDS):
+                while msvcrt.kbhit():
+                    self._on_key(msvcrt.getwch())
+            return
+        fd = sys.stdin.fileno()
+        try:
+            saved = termios.tcgetattr(fd)
+        except termios.error:
+            return
+        try:
+            tty.setcbreak(fd)  # keys arrive at once; Ctrl+C still works
+            while not self._stop.is_set():
+                ready, _w, _x = select.select([fd], [], [], settings.KEY_POLL_SECONDS)
+                if ready:
+                    data = os.read(fd, 32)
+                    if not data:
+                        return
+                    for char in data.decode("utf-8", "ignore"):
+                        self._on_key(char)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
     @staticmethod
     def available() -> bool:
         try:
@@ -124,8 +120,7 @@ class KeyListener:
 
     def __enter__(self) -> "KeyListener":
         if self.available():
-            reader = _read_key_windows if os.name == "nt" else _read_key_posix
-            self._thread = threading.Thread(target=reader, args=(self._stop, self._on_key), daemon=True)
+            self._thread = threading.Thread(target=self._listen, daemon=True)
             self._thread.start()
         return self
 

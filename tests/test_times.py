@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import filesync.times as times_module
 from filesync.times import (
     FileTimes,
     android_touch_args,
@@ -165,8 +166,9 @@ def test_write_local_times_windows_sets_creation_time_to_mtime_when_birth_zero(m
 
     fake_pywintypes = types.SimpleNamespace(Time=lambda epoch: ("PYWINTIME", epoch))
 
-    monkeypatch.setitem(sys.modules, "win32file", fake_win32file)
-    monkeypatch.setitem(sys.modules, "pywintypes", fake_pywintypes)
+    # times.py imports these at the top, and only on Windows; stand in for them here
+    monkeypatch.setattr(times_module, "win32file", fake_win32file, raising=False)
+    monkeypatch.setattr(times_module, "pywintypes", fake_pywintypes, raising=False)
     monkeypatch.setattr(sys, "platform", "win32")
 
     times = FileTimes(mtime=1700000123, atime=1700000100, birth=0)

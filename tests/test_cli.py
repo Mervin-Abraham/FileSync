@@ -2,6 +2,8 @@ import os
 
 import pytest
 
+from filesync import settings
+
 from FileSync import parse_kind, prompt_kind, select_device
 
 
@@ -261,18 +263,9 @@ def test_prompt_local_directory_browse_unavailable_falls_back_to_menu(tmp_path):
 
 
 def test_select_local_directory_without_tkinter_returns_empty(monkeypatch):
-    import builtins
-
     import FileSync
 
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "tkinter":
-            raise ImportError("no tkinter")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(FileSync, "Tk", None)  # what the top-level import leaves behind without python3-tk
     assert FileSync.select_local_directory("x") == ""
 
 
@@ -283,21 +276,63 @@ def test_resolve_adb_or_prompt_saves_path(tmp_path, monkeypatch):
 
     exe = tmp_path / ("adb.exe" if sys.platform == "win32" else "adb")
     exe.write_text("")
-    env_file = tmp_path / ".env"
+    local = tmp_path / "localsettings.py"
     monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
-    monkeypatch.setattr(FileSync, "save_env_value", lambda k, v: __import__("filesync.config", fromlist=["x"]).save_env_value(k, v, str(env_file)))
-    monkeypatch.delenv("ADB_PATH", raising=False)
-    answers = iter([str(tmp_path / "bad"), str(tmp_path)])
-    result = FileSync.resolve_adb_or_prompt(ask=lambda _p: next(answers))
+    monkeypatch.setattr(FileSync, "save_setting", lambda name, value: settings.save_setting(name, value, str(local)))
+    answers = iter(["n", str(tmp_path / "bad"), str(tmp_path)])  # no browser, a wrong path, then the right one
+    result = FileSync.resolve_adb_or_prompt(ask=lambda _p: next(answers), open_url=lambda _u: True)
     assert result == str(exe)
-    assert f"ADB_PATH={exe}" in env_file.read_text(encoding="utf-8")
+    assert settings.ADB_PATH == str(exe)  # used straight away in this run
+    assert f"ADB_PATH = {str(exe)!r}" in local.read_text(encoding="utf-8")
 
 
 def test_resolve_adb_or_prompt_blank_cancels(monkeypatch):
     import FileSync
 
     monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
-    assert FileSync.resolve_adb_or_prompt(ask=lambda _p: "") is None
+    assert FileSync.resolve_adb_or_prompt(ask=lambda _p: "", open_url=lambda _u: True) is None
+
+
+def test_missing_adb_points_to_googles_download_and_can_open_it(monkeypatch, capsys):
+    import FileSync
+
+    monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
+    monkeypatch.setattr(FileSync, "is_wsl", lambda: False)
+    monkeypatch.setattr(FileSync.sys, "platform", "darwin")
+    opened = []
+    answers = iter(["", ""])  # open the browser (default yes), then cancel the path prompt
+    result = FileSync.resolve_adb_or_prompt(ask=lambda _p: next(answers), open_url=lambda u: opened.append(u) or True)
+    out = capsys.readouterr().out
+    assert result is None
+    assert opened == [settings.ADB_DOWNLOAD_PAGE]
+    assert "platform-tools-latest-darwin.zip" in out and "brew install android-platform-tools" in out
+
+
+def test_missing_adb_under_wsl_asks_for_the_windows_build(monkeypatch, capsys):
+    import FileSync
+
+    monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
+    monkeypatch.setattr(FileSync, "is_wsl", lambda: True)
+    monkeypatch.setattr(FileSync.sys, "platform", "linux")
+    opened = []
+    answers = iter(["n", ""])  # decline the browser, then cancel
+    FileSync.resolve_adb_or_prompt(ask=lambda _p: next(answers), open_url=lambda u: opened.append(u))
+    out = capsys.readouterr().out
+    assert opened == []
+    assert "platform-tools-latest-windows.zip" in out and "WSL" in out
+
+
+def test_a_browser_that_cannot_open_does_not_stop_the_prompt(monkeypatch, capsys):
+    import FileSync
+
+    monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
+
+    def broken(_url):
+        raise RuntimeError("no browser")
+
+    answers = iter(["y", ""])
+    assert FileSync.resolve_adb_or_prompt(ask=lambda _p: next(answers), open_url=broken) is None
+    assert "Could not open a browser" in capsys.readouterr().out
 
 
 def _space(free_gb, need_gb, total_gb=100):

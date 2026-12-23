@@ -52,18 +52,14 @@ Install [Android platform-tools](https://developer.android.com/tools/releases/pl
 
 FileSync looks for ADB in this order:
 
-1. `ADB_PATH` (environment variable, or a line in the `.env` file next to `FileSync.py`)
+1. `ADB_PATH` in `localsettings.py` (next to `FileSync.py`)
 2. `ANDROID_HOME` / `ANDROID_SDK_ROOT`
 3. Android Studio's default folder (`%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` on Windows)
 4. `adb` on your PATH
 
-**If none of those find it, FileSync asks once** ("ADB path:"). Type the path to `adb.exe` or to its `platform-tools` folder and it saves the answer as `ADB_PATH` in `.env`, so you are never asked again.
+**If none of those find it, FileSync asks once** ("ADB path:"). Type the path to `adb.exe` or to its `platform-tools` folder and it saves the answer as `ADB_PATH` in `localsettings.py`, so you are never asked again.
 
-You can also set it by hand: copy `.env.example` to `.env` and edit, or for one session only:
-
-```powershell
-$env:ADB_PATH = "C:\platform-tools\adb.exe"
-```
+You can also set it by hand: copy `localsettings.example.py` to `localsettings.py` and edit it (see [Settings](#settings)).
 
 ### 3. Phone, first plug-in
 
@@ -93,7 +89,7 @@ pip install -r requirements.txt     # pywin32 is Windows-only and is skipped
 python3 FileSync.py
 ```
 
-- **ADB:** install `adb` (`sudo apt install adb` on Debian/Ubuntu, `brew install android-platform-tools` on macOS). FileSync checks `ADB_PATH` (also read from `.env`), then `ANDROID_HOME` / `ANDROID_SDK_ROOT`, then `~/Android/Sdk/platform-tools/adb` (Linux) or `~/Library/Android/sdk/platform-tools/adb` (macOS), then `adb` on your PATH.
+- **ADB:** install `adb` (`sudo apt install adb` on Debian/Ubuntu, `brew install android-platform-tools` on macOS). FileSync checks `ADB_PATH` in `localsettings.py`, then `ANDROID_HOME` / `ANDROID_SDK_ROOT`, then `~/Android/Sdk/platform-tools/adb` (Linux) or `~/Library/Android/sdk/platform-tools/adb` (macOS), then `adb` on your PATH.
 - **Udev rules (Linux):** if `adb devices` shows `no permissions`, install your distro's `android-udev-rules` package (or add a rule for your phone) and replug.
 - **Folder picker:** "Browse…" needs tkinter (`sudo apt install python3-tk`) and a desktop session. Without them, use **Type a path** (`~` works).
 - **Dates:** the modified and access dates are preserved. Windows can also set a file's *creation* date; Linux cannot, so only the modified/access dates are restored there.
@@ -101,7 +97,7 @@ python3 FileSync.py
   - Do **not** install Linux `adb` and expect it to see the phone; USB is not passed into WSL by default. FileSync prefers `adb.exe` under WSL for this reason.
   - Plug the phone into Windows and check it with `adb.exe devices` from WSL. It must say `device`.
   - Use `/mnt/c/...` paths for PC folders when you can (e.g. `/mnt/c/Users/<you>/Downloads/...`). Folders inside the WSL home also work but are slower, since `adb.exe` reads them over `\\wsl.localhost\...`.
-  - In `.env` or at the "ADB path:" prompt you can type either `/mnt/c/...` or `C:\...` for `adb.exe`.
+  - In `localsettings.py` or at the "ADB path:" prompt you can type either `/mnt/c/...` or `C:\...` for `adb.exe`.
 
 ---
 
@@ -263,7 +259,7 @@ If something fails or you press Ctrl+C, FileSync still prints a **Copied / Skipp
 
 ### Order
 
-Files are copied first to last: folder by folder, with numbers in order (`E2` before `E10`). Big files go one at a time, each from its first byte to its last. Many small files can run side by side, but they still start in order. Set `FILESYNC_JOBS=1` to force one at a time, or a larger number to force that many at once.
+Files are copied first to last: folder by folder, with numbers in order (`E2` before `E10`). Big files go one at a time, each from its first byte to its last. Many small files can run side by side, but they still start in order. Set `COPY_JOBS = 1` in `localsettings.py` to force one at a time, or a larger number to force that many at once.
 
 ### Pause and resume
 
@@ -294,6 +290,35 @@ Hop 2 should use this same PC folder as the source.
 **You can ignore it** when you are done forever: old phone retired, new phone already has the files, you will not run FileSync on that backup again. Deleting it does **not** change dates already set on the phone.
 
 Do **not** copy the backup with Explorer in the middle if you care about dates. Use FileSync for both hops.
+
+---
+
+## Settings
+
+All defaults live in `filesync/config.py`. It is committed and always there, so FileSync works as it is. To change something on your machine, copy the template and edit it:
+
+```powershell
+copy localsettings.example.py localsettings.py
+```
+
+`localsettings.py` sits next to `FileSync.py`, is **not** committed to git, and is read when FileSync starts. Anything set in it wins over `config.py`, so put only what you want to change there, and keep machine-specific values such as file paths in it: `ADB_PATH`, `STATE_FILE`, `LOG_DIR` and `WSL_ADB_GLOB` have no value in `config.py` at all (`WSL_ADB_GLOB` is where to look for a Windows `adb.exe` from inside WSL). The settings you can override are:
+
+| Setting | What it does | Default |
+|---------|--------------|---------|
+| `ADB_PATH` | Full path to adb or its `platform-tools` folder. FileSync writes this itself the first time it has to ask | auto-detect |
+| `COPY_JOBS` | `"auto"`, or a number. `1` copies strictly one file at a time | `"auto"` |
+| `MAX_COPY_JOBS`, `MIN_COPY_JOBS`, `DEFAULT_COPY_JOBS` | Limits for how many files copy at once | 8, 2, 4 |
+| `FREE_SPACE_RESERVE` | A copy is blocked if it would leave less than this fraction of the destination free | `0.01` (1%) |
+| `STATE_FILE`, `LOG_DIR`, `LOG_FILENAME` | Where the remembered folders and the logs go. Empty means next to `FileSync.py` | empty, `main_logger.log` |
+| `MAX_NAME_CHARS`, `FILE_LIST_LIMIT`, `SKIP_FILE_LIMIT` | How long file names are shown, and how many files are listed | 100, 15, 30 |
+| `PROBE_CANDIDATES`, `PROBE_FILES_PER_CANDIDATE`, `MIN_FILES_TO_PROBE`, `ADJUST_EVERY`, `IMPROVE_RATIO`, `DEGRADE_RATIO` | How `"auto"` tests and adjusts the number of files copied at once | `(2, 4, 6, 8)`, 8, 16, 50, 1.08, 0.92 |
+| `PHONE_ROOT`, `ADB_DEVICES_TIMEOUT`, `ADB_DOWNLOAD_PAGE`, `ADB_DOWNLOAD_ZIP` | Where phone browsing starts, how long to wait for `adb devices`, and the download links shown when adb is missing | `/sdcard/`, 15 s, Google's official pages |
+| `RESUME_ALIGN_BYTES`, `MANIFEST_SAVE_EVERY`, `FILE_REPLACE_ATTEMPTS` | How far back a resumed file restarts, how often the date manifest is saved, and how many times to retry a locked file | 1 MiB, 25 files, 8 |
+| `PROGRESS_POLL_SECONDS`, `PHONE_POLL_SECONDS`, `KEY_POLL_SECONDS` | How often progress, the phone and the pause key are checked | 1, 2, 0.2 s |
+| `LAST_TRANSFERS_SHOWN`, `SPEED_WINDOW_FILES`, `DASHBOARD_REFRESH_PER_SECOND`, `SPARKLINE_WIDTH`, `SPARKLINE_HISTORY` | Size and refresh of the progress screen | 5, 5, 8, 20, 120 |
+| `SPARK_CHARS`, `BAR_DONE_CHAR`, `BAR_ACTIVE_CHAR`, `BAR_EMPTY_CHAR` | The characters used for the bars. Use plain ones like `#` and `.` if your terminal shows boxes | block characters |
+
+A misspelled setting name, a value of the wrong kind, or one that makes no sense (such as `FREE_SPACE_RESERVE = 1` or a negative count) stops FileSync at start with a message saying which one. Each setting is explained in `filesync/config.py`.
 
 ---
 
@@ -335,13 +360,14 @@ Do **not** copy the backup with Explorer in the middle if you care about dates. 
 | New phone dates look like “today” | Keep `.filesync-manifest.json` — it is the source of truth. If it is gone, FileSync uses Windows file dates, so do not hop 2 from an Explorer copy that reset dates to today |
 | Wondering if you can delete `.filesync-manifest.json` | Keep it until hop 2 is finished if you can. If it is already gone, hop 2 falls back to Windows file dates. Deleting it does not change dates already on the phone |
 
-Logs (if you need them) are under `logs\` in the project folder.
+Logs (if you need them) are under `logs\` next to `FileSync.py`, wherever you start it from. Set `LOG_DIR` in `localsettings.py` to move them.
 
 ---
 
 ## Tests (optional)
 
 ```powershell
+py -3 -m pip install -r requirements-dev.txt
 py -3 -m pytest -q
 ```
 

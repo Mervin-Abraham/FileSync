@@ -6,11 +6,8 @@ import os
 import shutil
 from dataclasses import dataclass
 
+from filesync import settings
 from filesync.adb import build_shell_command, run_shell
-
-# After the copy, at least this fraction of the destination must still be free.
-RESERVE_FRACTION = 0.01
-
 
 @dataclass(frozen=True)
 class SpaceCheck:
@@ -33,7 +30,7 @@ class SpaceCheck:
         return max(0, self.free - self.need)
 
 
-def check_space(free: int, total: int, need: int, fraction: float = RESERVE_FRACTION) -> SpaceCheck:
+def check_space(free: int, total: int, need: int, fraction: float = settings.FREE_SPACE_RESERVE) -> SpaceCheck:
     return SpaceCheck(free=int(free), total=int(total), need=max(0, int(need)), reserve=int(total * fraction))
 
 
@@ -58,21 +55,14 @@ def parse_df_k(output: str) -> tuple[int, int] | None:
     return None
 
 
-def _existing_ancestor(path: str) -> str:
-    path = os.path.abspath(path)
-    while path and not os.path.exists(path):
-        parent = os.path.dirname(path)
-        if parent == path:
-            break
-        path = parent
-    return path
-
-
 def disk_space(kind: str, path: str, device: str | None, adb: str | None) -> tuple[int, int] | None:
     """(free_bytes, total_bytes) of the disk holding ``path``, or None if unknown."""
     try:
         if kind == "local":
-            usage = shutil.disk_usage(_existing_ancestor(path))
+            folder = os.path.abspath(path)  # a folder that doesn't exist yet: measure the nearest one that does
+            while not os.path.exists(folder) and os.path.dirname(folder) != folder:
+                folder = os.path.dirname(folder)
+            usage = shutil.disk_usage(folder)
             return usage.free, usage.total
         if not adb or not device:
             return None

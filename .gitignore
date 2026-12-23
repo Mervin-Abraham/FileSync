@@ -24,7 +24,7 @@ htmlcov/
 .ruff_cache/
 
 # FileSync runtime
-.env
+localsettings.py
 logs/
 .filesync-manifest.json
 .filesync-state.json

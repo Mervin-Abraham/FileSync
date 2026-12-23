@@ -252,15 +252,15 @@ def test_pause_control_toggles_and_kills_running_transfers():
     killed = []
     ctl.set_killer(lambda: killed.append(1))
     ctl.toggle()
-    assert ctl.paused and killed == [1] and not ctl.resume_requested
+    assert ctl.paused and killed == [1] and not ctl._resume.is_set()
     ctl.pause()  # already paused: nothing more to kill
     assert killed == [1]
     ctl.toggle()
-    assert ctl.paused and ctl.resume_requested  # resume asked, workers still held until finish_resume
+    assert ctl.paused and ctl._resume.is_set()  # resume asked, workers still held until finish_resume
     ctl.finish_resume()
-    assert not ctl.paused and not ctl.resume_requested
+    assert not ctl.paused and not ctl._resume.is_set()
     ctl.request_resume()  # not paused: ignored
-    assert not ctl.resume_requested
+    assert not ctl._resume.is_set()
 
 
 def test_p_key_toggles_pause_and_other_keys_do_nothing():
@@ -417,3 +417,52 @@ def test_a_lost_phone_while_continuing_is_not_retried_as_a_full_send(monkeypatch
             Endpoint("local", str(tmp_path)), Endpoint("mtp", "/sdcard/M/", "S"), "a.mkv", "adb", expected_size=100 * MIB
         )
     assert ("push",) not in calls and ("rm", True) not in calls  # partial kept for the next resume
+
+
+# ---- housekeeping ----
+
+def test_logger_falls_back_when_the_log_folder_cannot_be_created(monkeypatch, tmp_path):
+    import logging
+
+    import FileSync
+
+    blocker = tmp_path / "file-not-folder"
+    blocker.write_text("x")
+    from filesync import settings
+
+    monkeypatch.setattr(settings, "LOG_DIR", str(blocker / "logs"))
+    logging.getLogger("main").handlers.clear()
+    try:
+        logger = FileSync.get_logger()
+        assert any(isinstance(h, logging.NullHandler) for h in logger.handlers)
+        logger.info("still works")
+    finally:
+        logging.getLogger("main").handlers.clear()
+
+
+def test_online_serials_reads_adb_and_survives_failures(monkeypatch):
+    import subprocess
+
+    out = "List of devices attached\nAAA\tdevice usb:1 model:Pixel\nBBB\toffline\nCCC\tunauthorized\n"
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: out)
+    assert adb_mod.online_serials("adb") == {"AAA"}
+
+    def broken(*a, **k):
+        raise subprocess.TimeoutExpired("adb", 15)
+
+    monkeypatch.setattr(subprocess, "check_output", broken)
+    assert adb_mod.online_serials("adb") == set()
+
+
+def test_failing_to_restore_dates_is_logged_but_does_not_fail_the_copy(monkeypatch, tmp_path, caplog):
+    import logging
+
+    from filesync.manifest import FileRecord
+
+    record = FileRecord(size=1, mtime=1, atime=1, birth=1, times_known=True)
+    monkeypatch.setattr(copy_mod, "apply_times", lambda *a: (_ for _ in ()).throw(OSError("read-only")))
+    writer = MagicMock()
+    with caplog.at_level(logging.WARNING, logger="main"):
+        copy_mod._record_on_dest(Endpoint("local", str(tmp_path)), "a.mkv", record, None, writer, MagicMock(), None)
+    assert "Could not restore the original dates on a.mkv" in caplog.text
+    writer.upsert.assert_called_once()  # still recorded in the manifest

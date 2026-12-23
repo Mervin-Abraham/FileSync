@@ -96,7 +96,6 @@ def _drive_main(monkeypatch, tmp_path, *, prompts, outcomes):
         return dict(outcomes.pop(0))
 
     answers = iter(prompts)
-    monkeypatch.setattr(FileSync, "load_env_file", lambda: None)
     monkeypatch.setattr(FileSync, "_prompt_endpoint", lambda label, **kw: (src if label == "source" else dst, None))
     monkeypatch.setattr(FileSync, "prompt_ignore_mode", lambda: "all")
     monkeypatch.setattr(FileSync, "prompt_dest_folder", lambda dest, prefix, adb: prefix)

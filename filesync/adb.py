@@ -4,15 +4,15 @@ import glob
 import ntpath
 import os
 import posixpath
-import re
 import shlex
 import shutil
 import subprocess
 import sys
 import threading
 
+from filesync import settings
 from filesync.control import control
-from filesync.paths import normalize_relpath
+from filesync.paths import normalize_relpath, windows_path_to_wsl
 from filesync.sizes import parse_du_sk, parse_stat_paths
 
 
@@ -46,9 +46,6 @@ def is_wsl(env=None, platform: str | None = None) -> bool:
         return False
 
 
-WSL_WINDOWS_SDK_GLOB = "/mnt/c/Users/*/AppData/Local/Android/Sdk/platform-tools/adb.exe"
-
-
 def default_adb_candidates(
     env=None, platform: str | None = None, wsl: bool | None = None, globber=glob.glob
 ) -> list[str]:
@@ -72,8 +69,8 @@ def default_adb_candidates(
     if windows:
         candidates.append(default_adb_path(env))
         return candidates
-    if wsl:
-        candidates.extend(sorted(globber(WSL_WINDOWS_SDK_GLOB)))
+    if wsl and settings.WSL_ADB_GLOB:
+        candidates.extend(sorted(globber(settings.WSL_ADB_GLOB)))
     home = env.get("HOME") or os.path.expanduser("~")
     if platform == "darwin":
         candidates.append(posixpath.join(home, "Library", "Android", "sdk", "platform-tools", exe))
@@ -82,24 +79,35 @@ def default_adb_candidates(
     return candidates
 
 
-def windows_path_to_wsl(path: str) -> str:
-    """``C:\\Users\\me\\adb.exe`` -> ``/mnt/c/Users/me/adb.exe`` (no-op for other paths)."""
-    match = re.match(r"^([A-Za-z]):[\\/](.*)$", path or "")
-    if not match:
-        return path
-    return f"/mnt/{match.group(1).lower()}/" + match.group(2).replace("\\", "/")
+def normalize_adb_input(text: str, exists=os.path.exists, isdir=os.path.isdir, platform: str | None = None) -> str | None:
+    """Turn what a user typed into a path to the adb executable, or None.
 
-
-def _needs_windows_paths(adb: str, host_is_windows: bool | None = None) -> bool:
-    """A Windows ``adb.exe`` launched from WSL needs Windows-style local paths."""
-    host_is_windows = os.name == "nt" if host_is_windows is None else host_is_windows
-    return not host_is_windows and (adb or "").lower().endswith(".exe")
+    Accepts the ``adb`` file itself or the ``platform-tools`` folder, with
+    optional quotes and ``~``.
+    """
+    platform = sys.platform if platform is None else platform
+    exe = "adb.exe" if platform == "win32" else "adb"
+    cleaned = os.path.expanduser((text or "").strip().strip('"').strip("'"))
+    if not cleaned:
+        return None
+    if platform != "win32":
+        cleaned = windows_path_to_wsl(cleaned)  # C:\platform-tools typed inside WSL -> /mnt/c/platform-tools
+    if not isdir(cleaned) and not exists(cleaned) and exists(cleaned + ".exe"):
+        cleaned += ".exe"
+    if isdir(cleaned):
+        for name in (exe, "adb.exe"):
+            candidate = os.path.join(cleaned, name)
+            if exists(candidate):
+                return candidate
+        return None
+    return cleaned if exists(cleaned) else None
 
 
 def local_path_for_adb(adb: str, path: str, convert=None, host_is_windows: bool | None = None) -> str:
     """Local file path in the form ``adb`` expects (``wslpath -w`` for adb.exe under WSL)."""
-    if not _needs_windows_paths(adb, host_is_windows):
-        return path
+    host_is_windows = os.name == "nt" if host_is_windows is None else host_is_windows
+    if host_is_windows or not (adb or "").lower().endswith(".exe"):
+        return path  # only a Windows adb.exe launched from WSL needs Windows-style paths
     if convert is None:
         def convert(value: str) -> str:
             return subprocess.check_output(["wslpath", "-w", value], encoding="utf-8").strip()
@@ -110,17 +118,24 @@ def local_path_for_adb(adb: str, path: str, convert=None, host_is_windows: bool 
 
 
 def resolve_adb_path(
-    env=None, which=None, exists=None, platform: str | None = None, wsl: bool | None = None, globber=glob.glob
+    env=None,
+    which=None,
+    exists=None,
+    platform: str | None = None,
+    wsl: bool | None = None,
+    globber=glob.glob,
+    adb_path: str | None = None,
 ) -> str:
+    """Find adb: the ADB_PATH setting first, then the usual install folders, then PATH."""
     env = os.environ if env is None else env
     which = shutil.which if which is None else which
     exists = os.path.exists if exists is None else exists
     tried = []
-    env_path = env.get("ADB_PATH")
-    if env_path:
-        tried.append(env_path)
-        if exists(env_path):
-            return env_path
+    configured = settings.ADB_PATH if adb_path is None else adb_path
+    if configured:
+        tried.append(configured)
+        if exists(configured):
+            return configured
     for candidate in default_adb_candidates(env, platform, wsl, globber):
         tried.append(candidate)
         if exists(candidate):
@@ -131,7 +146,7 @@ def resolve_adb_path(
         tried.append(on_path)
         return on_path
     raise FileNotFoundError(
-        "ADB not found. Tried: " + ", ".join(tried) + ". Set ADB_PATH or install platform-tools."
+        "ADB not found. Tried: " + ", ".join(tried) + ". Set ADB_PATH in localsettings.py or install platform-tools."
     )
 
 
@@ -227,31 +242,22 @@ def terminate_active_transfers() -> None:
             pass
 
 
-_CONNECTION_LOSS_HINTS = (
-    "no devices",
-    "device offline",
-    "device not found",
-    "error: closed",
-    "protocol fault",
-    "unauthorized",
-    "device still authorizing",
-    "failed to get feature set",
-)
-
-
 def looks_like_connection_loss(message: str) -> bool:
     """True if an adb error message means the phone went away (cable, offline, unauthorized)."""
     lowered = (message or "").lower()
-    return any(hint in lowered for hint in _CONNECTION_LOSS_HINTS)
-
-
-def _adb_detail(stderr: str | None, stdout: str | None) -> str:
-    """The most useful line of adb's output: the last one that mentions an error, else the last line."""
-    lines = [line.strip() for line in ((stderr or "") + "\n" + (stdout or "")).splitlines() if line.strip()]
-    if not lines:
-        return ""
-    errors = [line for line in lines if "error" in line.lower() or "failed" in line.lower()]
-    return (errors or lines)[-1][:300]
+    return any(
+        hint in lowered
+        for hint in (
+            "no devices",
+            "device offline",
+            "device not found",
+            "error: closed",
+            "protocol fault",
+            "unauthorized",
+            "device still authorizing",
+            "failed to get feature set",
+        )
+    )
 
 
 class AdbTransferError(subprocess.CalledProcessError):
@@ -259,7 +265,10 @@ class AdbTransferError(subprocess.CalledProcessError):
 
     def __str__(self) -> str:
         verb = self.cmd[3] if isinstance(self.cmd, (list, tuple)) and len(self.cmd) > 3 else "transfer"
-        detail = _adb_detail(self.stderr, self.output) or f"exit status {self.returncode}"
+        # adb's most useful line: the last one that mentions an error, else the last line
+        lines = [ln.strip() for ln in ((self.stderr or "") + "\n" + (self.output or "")).splitlines() if ln.strip()]
+        errors = [ln for ln in lines if "error" in ln.lower() or "failed" in ln.lower()]
+        detail = (errors or lines or [""])[-1][:300] or f"exit status {self.returncode}"
         return f"adb {verb} failed: {detail}"
 
 
@@ -376,13 +385,17 @@ def remote_dir_exists(adb: str, serial: str, remote: str) -> bool | None:
     return None
 
 
+def devices_output(adb: str) -> str:
+    """Raw ``adb devices -l`` text. Raises CalledProcessError, OSError or TimeoutExpired if adb fails."""
+    return subprocess.check_output([adb, "devices", "-l"], encoding="utf-8", errors="replace", timeout=settings.ADB_DEVICES_TIMEOUT)
+
+
 def online_serials(adb: str) -> set[str]:
     """Serials of phones adb currently sees as ready. Empty if adb can't be run."""
     try:
-        output = subprocess.check_output([adb, "devices"], encoding="utf-8", errors="replace", timeout=15)
+        return {serial for serial, _model in parse_devices(devices_output(adb))}
     except (subprocess.SubprocessError, OSError):
         return set()
-    return {serial for serial, _model in parse_devices(output)}
 
 
 def list_remote_file_sizes(adb: str, serial: str, root: str) -> dict[str, int] | None:

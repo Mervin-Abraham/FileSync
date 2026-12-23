@@ -5,10 +5,7 @@ from __future__ import annotations
 import time
 from collections import deque
 
-SPARK_CHARS = "▁▂▃▄▅▆▇█"
-DONE_CHAR = "█"
-ACTIVE_CHAR = "▓"
-EMPTY_CHAR = "░"
+from filesync import settings
 
 
 def render_file_progress_bar(
@@ -16,10 +13,10 @@ def render_file_progress_bar(
     total: int,
     *,
     active: int = 0,
-    width: int = 20,
-    done_char: str = DONE_CHAR,
-    active_char: str = ACTIVE_CHAR,
-    empty_char: str = EMPTY_CHAR,
+    width: int = settings.SPARKLINE_WIDTH,
+    done_char: str = settings.BAR_DONE_CHAR,
+    active_char: str = settings.BAR_ACTIVE_CHAR,
+    empty_char: str = settings.BAR_EMPTY_CHAR,
 ) -> str:
     """Block bar for file job progress: done, in-flight, and pending."""
     if width < 1:
@@ -61,21 +58,21 @@ def render_sparkline(values: list[float], width: int = 20) -> str:
     lo = min(tail)
     hi = max(tail)
     if hi <= 0:
-        return SPARK_CHARS[0] * width
+        return settings.SPARK_CHARS[0] * width
     if hi <= lo:
-        return SPARK_CHARS[-1] * width
-    last = len(SPARK_CHARS) - 1
+        return settings.SPARK_CHARS[-1] * width
+    last = len(settings.SPARK_CHARS) - 1
     out: list[str] = []
     for value in tail:
         index = int((value - lo) / (hi - lo) * last)
-        out.append(SPARK_CHARS[index])
+        out.append(settings.SPARK_CHARS[index])
     return "".join(out)
 
 
 class TransferMetrics:
     """Sample overall speed and remaining files for live sparklines."""
 
-    def __init__(self, spark_width: int = 20, history: int = 120):
+    def __init__(self, spark_width: int = settings.SPARKLINE_WIDTH, history: int = settings.SPARKLINE_HISTORY):
         self.spark_width = spark_width
         self._overall_bps: deque[float] = deque(maxlen=history)
         self._files_remaining: deque[int] = deque(maxlen=history)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 import threading
 
+from filesync import settings
 from filesync.metrics import TransferMetrics, render_file_progress_bar
 from filesync.sizes import (
     ThroughputWindow,
@@ -17,8 +18,10 @@ from filesync.sizes import (
 )
 
 try:
-    from rich.console import Console
+    from rich.console import Console, Group
+    from rich.live import Live
     from rich.panel import Panel
+    from rich.progress_bar import ProgressBar
     from rich.rule import Rule
     from rich.table import Table
     from rich.text import Text
@@ -81,7 +84,7 @@ def menu(title: str | None, options: list[tuple[str, ...]]) -> None:
                 + max(len(tag) for _k, _l, _s, tag in rows)
                 + 2 * 4
             )
-            label_limit = max(20, min(MAX_NAME_CHARS + 1, int(_CONSOLE.width) - fixed - 2))
+            label_limit = max(20, min(settings.MAX_NAME_CHARS + 1, int(_CONSOLE.width) - fixed - 2))
         table.add_column("key", style="cyan", justify="right", no_wrap=True)
         table.add_column("label", no_wrap=wide, overflow="ellipsis")
         if wide:
@@ -308,9 +311,6 @@ def summary(counts: dict) -> None:
     )
 
 
-MAX_NAME_CHARS = 100
-FILE_LIST_LIMIT = 15
-SKIP_FILE_LIMIT = 30
 WONT_COPY = "[won't copy]"
 
 
@@ -324,14 +324,14 @@ def _shorten(text: str, limit: int) -> str:
 
 def _trim(name: str) -> str:
     """Names are shown at most 100 characters long."""
-    return _shorten(name, MAX_NAME_CHARS)
+    return _shorten(name, settings.MAX_NAME_CHARS)
 
 
 def _folder_row(key: str, name: str, nbytes: int | None = None, tag: str = "") -> tuple[str, ...]:
     return (key, f"{_trim(name)}/", format_size(nbytes) if nbytes else "", tag)
 
 
-def ordered_files(files: list[tuple[str, int]], limit: int = FILE_LIST_LIMIT) -> list[tuple[str, int]]:
+def ordered_files(files: list[tuple[str, int]], limit: int = settings.FILE_LIST_LIMIT) -> list[tuple[str, int]]:
     """The files that get listed: largest first, capped. Selection numbers follow this order."""
     ordered = sorted(files, key=lambda item: (-item[1], item[0].lower()))
     return ordered[:limit]
@@ -339,7 +339,7 @@ def ordered_files(files: list[tuple[str, int]], limit: int = FILE_LIST_LIMIT) ->
 
 def file_rows(
     files: list[tuple[str, int]],
-    limit: int = FILE_LIST_LIMIT,
+    limit: int = settings.FILE_LIST_LIMIT,
     numbered_from: int | None = None,
     skipped: set[str] | None = None,
 ) -> list[tuple[str, ...]]:
@@ -357,19 +357,6 @@ def file_rows(
 
 def _files_summary(files: list[tuple[str, int]]) -> str:
     return f"{len(files):,} files here, {format_size(sum(size for _n, size in files))}"
-
-
-def file_listing(
-    files: list[tuple[str, int]],
-    limit: int = FILE_LIST_LIMIT,
-    numbered_from: int | None = None,
-    skipped: set[str] | None = None,
-) -> None:
-    """Stand-alone table of a folder's files with sizes, largest first."""
-    if not files:
-        return
-    hint(_files_summary(files))
-    menu(None, file_rows(files, limit, numbered_from, skipped))
 
 
 def folder_listing(
@@ -411,25 +398,21 @@ def ignore_listing(
     for index, name in enumerate(dirs, 1):
         options.append(_folder_row(str(index), name, dir_sizes.get(name), WONT_COPY if name in ignored_labels else ""))
     if files:
-        options.extend(file_rows(files, SKIP_FILE_LIMIT, numbered_from=len(dirs) + 1, skipped=skipped_files))
+        options.extend(file_rows(files, settings.SKIP_FILE_LIMIT, numbered_from=len(dirs) + 1, skipped=skipped_files))
     menu(f"Skip folders  {path}", options)
     if files:
         hint(f"{_files_summary(files)}. Type a file's number to skip or unskip it.")
-    if totals is not None:
-        copy_total_line(*totals)
-
-
-def copy_total_line(to_copy: int, total: int) -> None:
-    """Running total while choosing what to skip: what will be copied out of the whole source."""
-    skipping = max(0, total - to_copy)
-    if skipping:
-        text = f"To copy  {format_size(to_copy)} of {format_size(total)}  (skipping {format_size(skipping)})"
-    else:
-        text = f"To copy  {format_size(to_copy)}  (everything)"
-    if _RICH:
-        _CONSOLE.print(Text("  " + text, style="bold cyan"))
-    else:
-        print("  " + text)
+    if totals is not None:  # running total: what will be copied out of the whole source
+        to_copy, total = totals
+        skipping = max(0, total - to_copy)
+        if skipping:
+            text = f"To copy  {format_size(to_copy)} of {format_size(total)}  (skipping {format_size(skipping)})"
+        else:
+            text = f"To copy  {format_size(to_copy)}  (everything)"
+        if _RICH:
+            _CONSOLE.print(Text("  " + text, style="bold cyan"))
+        else:
+            print("  " + text)
 
 
 def skip_folder_action(name: str, skipped: bool) -> None:
@@ -464,8 +447,8 @@ class TransferDashboard:
         self.remaining_bytes = self.copy_bytes - resumed_bytes
         self.copied_bytes = resumed_bytes
         self._paused = False
-        self._log: deque[tuple[str, int, float, float]] = deque(maxlen=5)
-        self._window = ThroughputWindow(5)
+        self._log: deque[tuple[str, int, float, float]] = deque(maxlen=settings.LAST_TRANSFERS_SHOWN)
+        self._window = ThroughputWindow(settings.SPEED_WINDOW_FILES)
         self._metrics = TransferMetrics()
         self._active: dict[str, int] = {}
         self._inflight: dict[str, int] = {}
@@ -488,9 +471,7 @@ class TransferDashboard:
         self._metrics.start()
         self._sample_metrics()
         if _RICH and _CONSOLE is not None and getattr(_CONSOLE, "is_terminal", False):
-            from rich.live import Live
-
-            self._live = Live(self._render(), console=_CONSOLE, refresh_per_second=8, transient=False)
+            self._live = Live(self._render(), console=_CONSOLE, refresh_per_second=settings.DASHBOARD_REFRESH_PER_SECOND, transient=False)
             self._live.__enter__()
         return self
 
@@ -550,7 +531,7 @@ class TransferDashboard:
                 f"  {relpath}  {format_size(size)}  {format_duration(seconds)}  {format_speed(speed)}"
             )
 
-    def record_skip(self, size: int, relpath: str = "") -> None:
+    def record_skip(self, relpath: str = "") -> None:
         with self._lock:
             if relpath:
                 self._active.pop(relpath, None)
@@ -559,7 +540,7 @@ class TransferDashboard:
             self._sample_metrics()
         self._refresh()
 
-    def record_fail(self, size: int = 0, relpath: str = "") -> None:
+    def record_fail(self, relpath: str = "") -> None:
         with self._lock:
             if relpath:
                 self._active.pop(relpath, None)
@@ -584,11 +565,6 @@ class TransferDashboard:
         return format_size(size) if size > 0 else "—"
 
     def _render(self):
-        from rich.console import Group
-        from rich.progress_bar import ProgressBar
-        from rich.table import Table
-        from rich.text import Text
-
         with self._lock:
             log_rows = list(self._log)
             inflight = dict(self._inflight)

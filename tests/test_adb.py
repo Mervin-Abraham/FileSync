@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from filesync.adb import (
+    normalize_adb_input,
     build_shell_command,
     default_adb_path,
     ensure_remote_parent,
@@ -20,10 +21,10 @@ from filesync.adb import (
 )
 
 
-def test_resolve_prefers_env(tmp_path):
+def test_resolve_prefers_the_adb_path_setting(tmp_path):
     fake = tmp_path / "adb.exe"
     fake.write_text("")
-    path = resolve_adb_path(env={"ADB_PATH": str(fake)}, exists=lambda p: p == str(fake), which=lambda _: None)
+    path = resolve_adb_path(env={}, adb_path=str(fake), exists=lambda p: p == str(fake), which=lambda _: None)
     assert path == str(fake)
 
 
@@ -45,7 +46,7 @@ def test_resolve_uses_default_when_present():
 
 
 def test_resolve_raises_when_missing():
-    with pytest.raises(FileNotFoundError, match="ADB_PATH"):
+    with pytest.raises(FileNotFoundError, match="ADB_PATH in localsettings.py"):
         resolve_adb_path(env={}, exists=lambda _p: False, which=lambda _: None)
 
 
@@ -246,9 +247,11 @@ def test_resolve_falls_back_to_path_on_linux():
     assert path == "/usr/bin/adb"
 
 
-def test_wsl_prefers_windows_adb_exe():
+def test_wsl_prefers_windows_adb_exe(monkeypatch):
+    from filesync import settings
     from filesync.adb import default_adb_candidates
 
+    monkeypatch.setattr(settings, "WSL_ADB_GLOB", "/mnt/c/Users/*/AppData/Local/Android/Sdk/platform-tools/adb.exe")
     out = default_adb_candidates(
         {"HOME": "/home/u"},
         platform="linux",
@@ -257,6 +260,13 @@ def test_wsl_prefers_windows_adb_exe():
     )
     assert out[0].endswith("/adb.exe")
     assert out[-1] == "/home/u/Android/Sdk/platform-tools/adb"
+
+
+def test_wsl_does_not_look_for_a_windows_adb_until_a_path_is_configured():
+    from filesync.adb import default_adb_candidates
+
+    out = default_adb_candidates({"HOME": "/home/u"}, platform="linux", wsl=True, globber=lambda _p: ["/should/not/be/used"])
+    assert out == ["/home/u/Android/Sdk/platform-tools/adb"]
 
 
 def test_resolve_wsl_uses_adb_exe_from_path():
@@ -295,7 +305,7 @@ def test_push_passes_converted_path(monkeypatch):
 
 
 def test_windows_path_to_wsl():
-    from filesync.adb import windows_path_to_wsl
+    from filesync.paths import windows_path_to_wsl
 
     assert windows_path_to_wsl(r"C:\Users\me\adb.exe") == "/mnt/c/Users/me/adb.exe"
     assert windows_path_to_wsl("/usr/bin/adb") == "/usr/bin/adb"
@@ -358,3 +368,31 @@ def test_list_remote_file_sizes_is_relative_and_none_on_failure(mock_run_shell):
     assert list_remote_file_sizes("adb", "S", "/sdcard/Movies/Binge/") == {"A/x.mkv": 100, "y.mp4": 7}
     mock_run_shell.return_value = MagicMock(returncode=1, stdout="", stderr="no devices")
     assert list_remote_file_sizes("adb", "S", "/sdcard/x") is None
+
+
+def test_normalize_adb_input_file_and_folder(tmp_path):
+    import sys
+
+    exe = tmp_path / ("adb.exe" if sys.platform == "win32" else "adb")
+    exe.write_text("")
+    assert normalize_adb_input(str(exe)) == str(exe)
+    assert normalize_adb_input(f'"{tmp_path}"') == str(exe)
+    assert normalize_adb_input(str(tmp_path / "missing")) is None
+    assert normalize_adb_input("") is None
+
+
+def test_normalize_adb_input_windows_path_inside_wsl(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_exists(p):
+        seen.setdefault("checked", []).append(p)
+        return p == "/mnt/c/platform-tools/adb.exe"
+
+    out = normalize_adb_input(r"C:\platform-tools\adb", exists=fake_exists, isdir=lambda p: False, platform="linux")
+    assert out == "/mnt/c/platform-tools/adb.exe"
+
+
+def test_normalize_adb_input_adds_exe_on_windows(tmp_path):
+    exe = tmp_path / "adb.exe"
+    exe.write_text("")
+    assert normalize_adb_input(str(tmp_path / "adb"), platform="win32") == str(exe)
