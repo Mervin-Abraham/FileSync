@@ -46,20 +46,64 @@ def header(title: str, subtitle: str = "") -> None:
     print(f"\n{title}" + (f" — {subtitle}" if subtitle else ""))
 
 
-def menu(title: str, options: list[tuple[str, str]]) -> None:
-    """Print a numbered (or keyed) menu. options are (key, label)."""
+def menu(title: str | None, options: list[tuple[str, ...]]) -> None:
+    """Print a numbered (or keyed) menu without borders.
+
+    Each option is ``(key, label)`` or ``(key, label, size, tag)``. When any option
+    has a size or tag they are shown as their own aligned columns, so names, sizes
+    and tags line up like a table. An empty key makes an unselectable, dim row.
+    """
+    wide = any(len(option) > 2 for option in options)
+
+    def parts(option):
+        key, label = option[0], option[1]
+        size = option[2] if len(option) > 2 else ""
+        tag = option[3] if len(option) > 3 else ""
+        return key, label, size, tag
+
     if _RICH:
-        table = Table(show_header=False, box=None, padding=(0, 1), title=title, title_style="bold")
+        # Text() cells are literal: names like "[TGx] Movie.mkv" must not be read as Rich markup.
+        table = Table(
+            show_header=False,
+            box=None,
+            padding=(0, 1),
+            title=Text(title) if title else None,
+            title_style="bold",
+        )
+        rows = [parts(option) for option in options]
+        label_limit = None
+        if wide:
+            # Number, size and tag columns keep their full width; only the name column
+            # gives way on a narrow terminal, and it is shortened (not squeezed to nothing).
+            fixed = (
+                max(len(f"{key})") if key else 0 for key, *_ in rows)
+                + max(len(size) for _k, _l, size, _t in rows)
+                + max(len(tag) for _k, _l, _s, tag in rows)
+                + 2 * 4
+            )
+            label_limit = max(20, min(MAX_NAME_CHARS + 1, int(_CONSOLE.width) - fixed - 2))
         table.add_column("key", style="cyan", justify="right", no_wrap=True)
-        table.add_column("label")
-        for key, label in options:
-            table.add_row(f"{key})", label)
+        table.add_column("label", no_wrap=wide, overflow="ellipsis")
+        if wide:
+            table.add_column("size", justify="right", no_wrap=True)
+            table.add_column("tag", no_wrap=True, style="yellow")
+        for key, label, size, tag in rows:
+            if label_limit:
+                label = _shorten(label, label_limit)
+            style = "dim" if key == "" else None
+            row = [Text(f"{key})" if key else ""), Text(label)]
+            if wide:
+                row += [Text(size), Text(tag)]
+            table.add_row(*row, style=style)
         _CONSOLE.print()
         _CONSOLE.print(table)
         return
-    print(f"\n{title}")
-    for key, label in options:
-        print(f"  {key}) {label}")
+    if title:
+        print(f"\n{title}")
+    for option in options:
+        key, label, size, tag = parts(option)
+        lead = f"  {key}) " if key else "     "
+        print(lead + label + (f"  {size}" if size else "") + (f"  {tag}" if tag else ""))
 
 
 def hint(message: str) -> None:
@@ -123,6 +167,8 @@ def recap(
     copy_bytes = stats.get("copy_bytes")
     already_files = stats.get("already_files") or 0
     already_bytes = stats.get("already_bytes") or 0
+    resume_files = stats.get("resume_files") or 0
+    resume_bytes = stats.get("resume_bytes") or 0
 
     def _job_line(count, size) -> str:
         parts = []
@@ -133,9 +179,20 @@ def recap(
         return " · ".join(parts)
 
     job = _job_line(files, nbytes)
-    to_copy = _job_line(copy_files, copy_bytes) if already_files or already_bytes else ""
+    to_copy = _job_line(copy_files, copy_bytes) if already_files or already_bytes or resume_files else ""
+    resuming = (
+        f"{resume_files:,} half-copied file{'s' if resume_files != 1 else ''} · "
+        f"{format_size(resume_bytes)} already sent, will continue"
+        if resume_files
+        else ""
+    )
     already = _job_line(already_files, already_bytes)
     space_line, space_ok = space_summary(space, space_unknown)
+    file_items = set(stats.get("ignored_file_items") or [])
+
+    def _skip_names() -> str:
+        return ", ".join(item if item in file_items else f"{item}/" for item in ignored)
+
     if _RICH:
         body = Text()
         body.append("Source  ", style="dim")
@@ -151,9 +208,12 @@ def recap(
         if already:
             body.append("\nAlready ", style="dim")
             body.append(already, style="green")
+        if resuming:
+            body.append("\nResume  ", style="dim")
+            body.append(resuming, style="green")
         if ignored:
             body.append("\nSkip    ", style="dim")
-            skip = ", ".join(f"{item}/" for item in ignored)
+            skip = _skip_names()
             if ignored_files:
                 skip += f"  ({ignored_files:,} files)"
             body.append(skip, style="yellow")
@@ -179,9 +239,11 @@ def recap(
         print(f"  To copy: {to_copy}")
     if already:
         print(f"  Already: {already}")
+    if resuming:
+        print(f"  Resume:  {resuming}")
     if ignored:
         extra = f"  ({ignored_files:,} files)" if ignored_files else ""
-        print("  Skip:   " + ", ".join(f"{item}/" for item in ignored) + extra)
+        print("  Skip:   " + _skip_names() + extra)
     if space_line:
         print(f"  Space:  {space_line}")
 
@@ -246,38 +308,68 @@ def summary(counts: dict) -> None:
     )
 
 
-def _folder_label(name: str, nbytes: int | None = None, tag: str = "") -> str:
-    parts = [f"{name}/"]
-    if nbytes:
-        parts.append(format_size(nbytes))
-    if tag:
-        parts.append(tag)
-    return "  ".join(parts)
-
-
+MAX_NAME_CHARS = 100
 FILE_LIST_LIMIT = 15
+SKIP_FILE_LIMIT = 30
+WONT_COPY = "[won't copy]"
 
 
-def file_listing(files: list[tuple[str, int]], limit: int = FILE_LIST_LIMIT) -> None:
-    """Files in the current folder with their sizes, largest first (not selectable)."""
+def _shorten(text: str, limit: int) -> str:
+    """Shorten in the middle with an ellipsis, keeping the start and the ending (file extension)."""
+    if limit < 8 or len(text) <= limit:
+        return text
+    tail = min(20, limit // 3)
+    return text[: limit - tail - 1] + "…" + text[len(text) - tail :]
+
+
+def _trim(name: str) -> str:
+    """Names are shown at most 100 characters long."""
+    return _shorten(name, MAX_NAME_CHARS)
+
+
+def _folder_row(key: str, name: str, nbytes: int | None = None, tag: str = "") -> tuple[str, ...]:
+    return (key, f"{_trim(name)}/", format_size(nbytes) if nbytes else "", tag)
+
+
+def ordered_files(files: list[tuple[str, int]], limit: int = FILE_LIST_LIMIT) -> list[tuple[str, int]]:
+    """The files that get listed: largest first, capped. Selection numbers follow this order."""
+    ordered = sorted(files, key=lambda item: (-item[1], item[0].lower()))
+    return ordered[:limit]
+
+
+def file_rows(
+    files: list[tuple[str, int]],
+    limit: int = FILE_LIST_LIMIT,
+    numbered_from: int | None = None,
+    skipped: set[str] | None = None,
+) -> list[tuple[str, ...]]:
+    """Table rows for a folder's files: name, size and a won't-copy tag, largest first."""
+    skipped = skipped or set()
+    rows: list[tuple[str, ...]] = []
+    for offset, (name, size) in enumerate(ordered_files(files, limit)):
+        key = str(numbered_from + offset) if numbered_from else ""
+        rows.append((key, _trim(name), format_size(size), WONT_COPY if name in skipped else ""))
+    rest = sorted(files, key=lambda item: (-item[1], item[0].lower()))[limit:]
+    if rest:
+        rows.append(("", f"… and {len(rest):,} more", format_size(sum(size for _n, size in rest)), ""))
+    return rows
+
+
+def _files_summary(files: list[tuple[str, int]]) -> str:
+    return f"{len(files):,} files here, {format_size(sum(size for _n, size in files))}"
+
+
+def file_listing(
+    files: list[tuple[str, int]],
+    limit: int = FILE_LIST_LIMIT,
+    numbered_from: int | None = None,
+    skipped: set[str] | None = None,
+) -> None:
+    """Stand-alone table of a folder's files with sizes, largest first."""
     if not files:
         return
-    ordered = sorted(files, key=lambda item: (-item[1], item[0].lower()))
-    total = sum(size for _name, size in ordered)
-    shown = ordered[:limit]
-    width = 56
-    if _CONSOLE is not None:
-        width = max(32, min(72, int(_CONSOLE.width) - 24))
-    lines = [f"  {len(ordered):,} files here, {format_size(total)}"]
-    for name, size in shown:
-        lines.append(f"    {display_path(name, width):<{min(width, 60)}}  {format_size(size):>9}")
-    rest = ordered[limit:]
-    if rest:
-        lines.append(f"    … and {len(rest):,} more, {format_size(sum(size for _n, size in rest))}")
-    if _RICH:
-        _CONSOLE.print("\n".join(lines), style="dim", highlight=False, markup=False)
-    else:
-        print("\n".join(lines))
+    hint(_files_summary(files))
+    menu(None, file_rows(files, limit, numbered_from, skipped))
 
 
 def folder_listing(
@@ -289,12 +381,14 @@ def folder_listing(
     dir_sizes: dict[str, int] | None = None,
 ) -> None:
     back_label = "Back" if at_root else "Up one level"
-    options = [("0", "Use this folder"), ("b", back_label)]
+    options: list[tuple[str, ...]] = [("0", "Use this folder"), ("b", back_label)]
     dir_sizes = dir_sizes or {}
-    options.extend((str(index), _folder_label(name, dir_sizes.get(name))) for index, name in enumerate(dirs, 1))
+    options.extend(_folder_row(str(index), name, dir_sizes.get(name)) for index, name in enumerate(dirs, 1))
+    if files:
+        options.extend(file_rows(files))
     menu(f"Folder  {path}", options)
     if files:
-        file_listing(files)
+        hint(_files_summary(files))
     elif file_count:
         hint(f"{file_count:,} files here")
 
@@ -306,19 +400,36 @@ def ignore_listing(
     at_root: bool,
     dir_sizes: dict[str, int] | None = None,
     files: list[tuple[str, int]] | None = None,
+    skipped_files: set[str] | None = None,
+    totals: tuple[int, int] | None = None,
 ) -> None:
     back_label = "Back" if at_root else "Up one level"
-    options = [("0", "Done — start copying"), ("b", back_label)]
+    options: list[tuple[str, ...]] = [("0", "Done — start copying"), ("b", back_label)]
     if not at_root:
         options.append(("s", "Skip this whole folder and go up"))
     dir_sizes = dir_sizes or {}
     for index, name in enumerate(dirs, 1):
-        skipped = name in ignored_labels
-        tag = "[won't copy]" if skipped else ""
-        options.append((str(index), _folder_label(name, dir_sizes.get(name), tag)))
+        options.append(_folder_row(str(index), name, dir_sizes.get(name), WONT_COPY if name in ignored_labels else ""))
+    if files:
+        options.extend(file_rows(files, SKIP_FILE_LIMIT, numbered_from=len(dirs) + 1, skipped=skipped_files))
     menu(f"Skip folders  {path}", options)
     if files:
-        file_listing(files)
+        hint(f"{_files_summary(files)}. Type a file's number to skip or unskip it.")
+    if totals is not None:
+        copy_total_line(*totals)
+
+
+def copy_total_line(to_copy: int, total: int) -> None:
+    """Running total while choosing what to skip: what will be copied out of the whole source."""
+    skipping = max(0, total - to_copy)
+    if skipping:
+        text = f"To copy  {format_size(to_copy)} of {format_size(total)}  (skipping {format_size(skipping)})"
+    else:
+        text = f"To copy  {format_size(to_copy)}  (everything)"
+    if _RICH:
+        _CONSOLE.print(Text("  " + text, style="bold cyan"))
+    else:
+        print("  " + text)
 
 
 def skip_folder_action(name: str, skipped: bool) -> None:
@@ -331,14 +442,16 @@ def skip_folder_action(name: str, skipped: bool) -> None:
     menu(title, [("1", "Look inside"), ("2", skip_label), ("b", "Back")])
 
 
-def sync_progress(relpaths: list[str], total_bytes: int = 0, copy_bytes: int = 0) -> "TransferDashboard":
-    return TransferDashboard(relpaths, total_bytes=total_bytes, copy_bytes=copy_bytes)
+def sync_progress(
+    relpaths: list[str], total_bytes: int = 0, copy_bytes: int = 0, resumed_bytes: int = 0
+) -> "TransferDashboard":
+    return TransferDashboard(relpaths, total_bytes=total_bytes, copy_bytes=copy_bytes, resumed_bytes=resumed_bytes)
 
 
 class TransferDashboard:
     """Live last-5 transfer log, sparklines, byte progress, and wall-clock ETA."""
 
-    def __init__(self, relpaths: list[str], total_bytes: int = 0, copy_bytes: int = 0):
+    def __init__(self, relpaths: list[str], total_bytes: int = 0, copy_bytes: int = 0, resumed_bytes: int = 0):
         self._relpaths = relpaths
         self.total_files = len(relpaths)
         self.done_files = 0
@@ -346,8 +459,11 @@ class TransferDashboard:
         self.copy_bytes = max(0, int(copy_bytes or 0))
         if not self.copy_bytes:
             self.copy_bytes = self.total_bytes
-        self.remaining_bytes = self.copy_bytes
-        self.copied_bytes = 0
+        # Half-copied files from an earlier run count as already sent.
+        resumed_bytes = min(max(0, int(resumed_bytes or 0)), self.copy_bytes)
+        self.remaining_bytes = self.copy_bytes - resumed_bytes
+        self.copied_bytes = resumed_bytes
+        self._paused = False
         self._log: deque[tuple[str, int, float, float]] = deque(maxlen=5)
         self._window = ThroughputWindow(5)
         self._metrics = TransferMetrics()
@@ -409,15 +525,21 @@ class TransferDashboard:
             self._sample_metrics()
         self._refresh()
 
-    def record_copy(self, relpath: str, size: int, seconds: float) -> None:
+    def set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        self._refresh()
+
+    def record_copy(self, relpath: str, size: int, seconds: float, transferred: int | None = None) -> None:
+        """``size`` is the whole file; ``transferred`` is what was actually sent this time (speed)."""
         size = max(0, int(size or 0))
         seconds = max(0.0, float(seconds or 0))
-        speed = size / seconds if seconds > 0 else 0.0
+        sent = size if transferred is None else max(0, int(transferred))
+        speed = sent / seconds if seconds > 0 else 0.0
         with self._lock:
             self._active.pop(relpath, None)
             self._inflight.pop(relpath, None)
             self._log.append((relpath, size, seconds, speed))
-            self._window.add(size, seconds)
+            self._window.add(sent, seconds)
             self.copied_bytes += size
             self.remaining_bytes = max(0, self.remaining_bytes - size)
             self.done_files += 1
@@ -564,4 +686,8 @@ class TransferDashboard:
             (files_meta, "yellow"),
             (f"  {files_left}", "dim"),
         )
-        return Group(active_table, Text(""), table, Text(""), bar, meta, charts)
+        if self._paused:
+            status = Text("  Paused. Press p to resume, Ctrl+C to stop.", style="bold yellow")
+        else:
+            status = Text("  p pause   Ctrl+C stop", style="dim")
+        return Group(active_table, Text(""), table, Text(""), bar, meta, charts, status)

@@ -43,6 +43,16 @@ def local_tree_size(path: str) -> int:
     return total
 
 
+def parse_stat_paths(output: str) -> list[tuple[str, int]]:
+    """Parse ``stat -c '%s %n'`` lines into [(full path, bytes)]."""
+    items: list[tuple[str, int]] = []
+    for line in (output or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            items.append((parts[1], int(parts[0])))
+    return items
+
+
 def parse_stat_sizes(output: str) -> list[tuple[str, int]]:
     """Parse ``stat -c '%s %n'`` lines into [(file name, bytes)]. Paths are reduced to the name."""
     files: list[tuple[str, int]] = []

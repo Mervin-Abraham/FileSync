@@ -261,6 +261,16 @@ Camera/IMG_20260301_142210.jpg  2.2 MB
 
 If something fails or you press Ctrl+C, FileSync still prints a **Copied / Skipped / Failed** summary.
 
+### Order
+
+Files are copied first to last: folder by folder, with numbers in order (`E2` before `E10`). Big files go one at a time, each from its first byte to its last. Many small files can run side by side, but they still start in order. Set `FILESYNC_JOBS=1` to force one at a time, or a larger number to force that many at once.
+
+### Pause and resume
+
+Press **p** while a copy runs to pause. FileSync stops the transfers, keeps the half-copied files, and says it is safe to unplug the phone. Plug it back in, unlock it, and press **p** again. FileSync waits for the phone, then continues each file from where it stopped instead of starting it over. Ctrl+C stops the copy the same way, and the **Retry** option next time picks it up.
+
+Half-copied files from a phone copy are saved as `name.filesync.partial` and only get their real name once every byte has arrived. If continuing a file ever fails, FileSync sends that one file again from the start. PC-to-PC copies and phone-to-phone hops pause after the current file, because they cannot continue in the middle of one.
+
 ---
 
 ## `.filesync-manifest.json` — keep this on the PC
@@ -321,7 +331,7 @@ Do **not** copy the backup with Explorer in the middle if you care about dates. 
 | `No devices found` | Cable, USB debugging, File transfer mode, unlock phone, `adb devices` |
 | `unauthorized` | Unlock phone → Allow USB debugging |
 | Copy is slow at `/sdcard/` listing | Normal: browsing is a simple folder list. The wait before **Ready to copy** is FileSync counting files |
-| Run stopped at 2,000 / 3,000 files | Start the same source and dest again; already-copied files are skipped |
+| Copy failed, the phone disconnected, or you pressed Ctrl+C | Choose **Retry** in the **Next** menu under the summary. If you already quit, FileSync offers the same retry when it starts again (it remembers the last unfinished copy in `.filesync-state.json`). Files that finished are skipped, and half-copied ones continue where they stopped |
 | New phone dates look like “today” | Keep `.filesync-manifest.json` — it is the source of truth. If it is gone, FileSync uses Windows file dates, so do not hop 2 from an Explorer copy that reset dates to today |
 | Wondering if you can delete `.filesync-manifest.json` | Keep it until hop 2 is finished if you can. If it is already gone, hop 2 falls back to Windows file dates. Deleting it does not change dates already on the phone |
 

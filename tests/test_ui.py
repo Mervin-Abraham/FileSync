@@ -159,3 +159,66 @@ def test_space_summary_texts():
     assert ok is True and "40 GB left after copy" in text
     text, ok = ui.space_summary(check_space(5 * GB, 100 * GB, 10 * GB))
     assert ok is False and "6.0 GB too much" in text and "1.0 GB (1%)" in text
+
+
+def test_file_listing_shows_long_names_in_full_on_a_wide_terminal(capsys, monkeypatch):
+    name = "The Mandalorian and Grogu 2026 IMAX 2160p UHD BDRip HEVC 10bit DV HDR TrueHD.7.1 Atmos MUSHR00M.mkv"
+    monkeypatch.setattr(ui._CONSOLE, "width", 190)
+    ui.file_listing([(name, 26550095138), ("short.mkv", 29398729099)])
+    out = capsys.readouterr().out
+    assert name in out and "…" not in out
+    assert "25 GB" in out and "27 GB" in out
+
+
+def test_names_over_100_characters_are_trimmed_and_keep_their_ending(capsys, monkeypatch):
+    monkeypatch.setattr(ui._CONSOLE, "width", 250)
+    long_name = "A" * 130 + ".mkv"
+    exactly_100 = "B" * 96 + ".mkv"
+    ui.file_listing([(long_name, 2048), (exactly_100, 1024)])
+    out = capsys.readouterr().out
+    shown = [line.split()[0] for line in out.splitlines() if ".mkv" in line]
+    assert all(len(name) <= 100 for name in shown)
+    assert any("…" in name and name.endswith(".mkv") for name in shown)
+    assert exactly_100 in out  # 100 characters is not trimmed
+
+
+def test_list_is_a_borderless_table_with_size_next_to_the_name(capsys, monkeypatch):
+    monkeypatch.setattr(ui._CONSOLE, "width", 120)
+    ui.ignore_listing(
+        "/x", ["Short", "A much longer folder name"], {"Short"}, at_root=True,
+        dir_sizes={"Short": 5 * 1024**3, "A much longer folder name": 700 * 1024**2},
+        files=[("movie.mkv", 3 * 1024**3), ("a.txt", 20)], skipped_files={"a.txt"},
+    )
+    out = capsys.readouterr().out
+    assert not any(ch in out for ch in "│┃─╭╮╰╯┌┐└┘|+")
+    rows = {line.split(")")[0].strip(): line for line in out.splitlines() if ")" in line}
+    assert "Short/" in rows["1"] and "5.0 GB" in rows["1"] and "[won't copy]" in rows["1"]
+    assert "movie.mkv" in rows["3"] and "3.0 GB" in rows["3"]
+    assert "a.txt" in rows["4"] and "[won't copy]" in rows["4"]
+    # sizes line up in one column: they end at the same position on every row
+    ends = {len(rows[k].split("[")[0].rstrip()) for k in ("1", "2", "3", "4")}
+    assert len(ends) == 1
+
+
+def test_square_brackets_in_names_are_shown_literally(capsys, monkeypatch):
+    monkeypatch.setattr(ui._CONSOLE, "width", 120)
+    ui.folder_listing("/x/[raw]", ["[YTS] Show"], 1, files=[("[TGx] Movie (2020) [1080p].mkv", 2048)])
+    out = capsys.readouterr().out
+    assert "[YTS] Show/" in out and "[TGx] Movie (2020) [1080p].mkv" in out and "/x/[raw]" in out
+
+
+def test_narrow_terminal_keeps_numbers_sizes_and_tags_and_shortens_only_names(capsys, monkeypatch):
+    monkeypatch.setattr(ui._CONSOLE, "width", 80)
+    long_dir = "Avatar.Fire.And.Ash.2025.2160p.AMZN.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BEN.THE.MEN"
+    long_file = "The Mandalorian and Grogu 2026 IMAX 2160p UHD BDRip HEVC 10bit DV HDR TrueHD.7.1 Atmos MUSHR00M.mkv"
+    ui.ignore_listing(
+        "/x", [long_dir], {long_dir}, at_root=True, dir_sizes={long_dir: 36 * 1024**3},
+        files=[(long_file, 25 * 1024**3)], skipped_files={long_file},
+    )
+    out = capsys.readouterr().out
+    rows = [line for line in out.splitlines() if line.strip().startswith(("1)", "2)"))]
+    assert len(rows) == 2
+    for number, row in zip(("1)", "2)"), rows):
+        assert number in row and "[won't copy]" in row and "…" in row
+        assert max(len(line) for line in out.splitlines()) <= 80
+    assert "36 GB" in rows[0] and "25 GB" in rows[1] and rows[1].rstrip().endswith("[won't copy]")

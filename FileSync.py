@@ -5,14 +5,16 @@ import os
 import subprocess
 from datetime import datetime
 
-from filesync.adb import build_shell_command, parse_devices, resolve_adb_path, run_shell
+from filesync.adb import build_shell_command, parse_devices, remote_dir_exists, resolve_adb_path, run_shell
 from filesync.config import load_env_file, normalize_adb_input, save_env_value
-from filesync.copy import Endpoint, dest_prefix_for, source_job_stats, sync_directories
+from filesync.copy import Endpoint, dest_prefix_for, path_bytes, remove_stale_partials, source_job_stats, sync_directories
 from filesync.tuner import copy_jobs_mode
 from filesync.manifest import load_manifest
 from filesync.paths import is_ignored, join_mtp_path, join_relpath, parent_mtp_path, prune_ignore_prefixes
 from filesync.sizes import local_tree_size, parse_du_sk, parse_stat_sizes
 from filesync.space import check_dest_space
+from filesync.jobs import clear_job, endpoints as job_endpoints, load_job, record_result, retry_label, needs_retry
+from filesync.state import recall, recall_pc_dir, remember
 from filesync import ui
 
 LOG_DIR = "logs"
@@ -55,7 +57,7 @@ def select_device(devices: list[tuple[str, str | None]], choose) -> str | None:
         ui.warn("Enter a number from the list, or b to go back.")
 
 
-def select_local_directory(title: str) -> str:
+def select_local_directory(title: str, initialdir: str | None = None) -> str:
     """Open a folder picker. Returns "" if cancelled or no GUI is available.
 
     tkinter is imported lazily: on Linux it needs the ``python3-tk`` package
@@ -70,7 +72,7 @@ def select_local_directory(title: str) -> str:
         return ""
     root.withdraw()
     try:
-        path = filedialog.askdirectory(title=title)
+        path = filedialog.askdirectory(title=title, initialdir=initialdir or None)
     finally:
         root.destroy()
     if not path:
@@ -97,68 +99,27 @@ def list_local_folder(path: str) -> tuple[list[str], list[tuple[str, int]]] | No
     return dirs, files
 
 
-def traverse_local_directories(start: str | None = None, ask=ui.ask) -> str | None:
-    """Walk PC folders in the terminal, listing files with sizes. Same keys as the phone browser."""
-    current = os.path.abspath(os.path.expanduser(start or "~"))
+def prompt_local_directory(label: str, ask=ui.ask, browse=select_local_directory) -> str | None:
+    key = f"pc_{label}"
     while True:
-        listing = list_local_folder(current)
-        parent = os.path.dirname(current)
-        at_root = parent == current
-        if listing is None:
-            ui.warn(f"Can't open {current}")
-            if at_root:
-                return None
-            current = parent
-            continue
-        dirs, files = listing
-        ui.folder_listing(current, dirs, len(files), at_root=at_root, files=files)
-        choice = ask("Choice: ").strip().strip('"')
-        lowered = choice.lower()
-        if lowered in ("0", "select"):
-            return current
-        if lowered in ("b", ".."):
-            if at_root:
-                return None
-            current = parent
-            continue
-        if choice.isdigit() and 1 <= int(choice) <= len(dirs):
-            current = os.path.join(current, dirs[int(choice) - 1])
-            continue
-        typed = os.path.expanduser(choice)
-        if choice and os.path.isabs(typed) and os.path.isdir(typed):
-            current = os.path.abspath(typed)
-            continue
-        ui.warn("Enter 0 to use this folder, b to go up, a folder number, or a full path.")
-
-
-def prompt_local_directory(
-    label: str, ask=ui.ask, browse=select_local_directory, traverse=traverse_local_directories
-) -> str | None:
-    while True:
-        ui.menu(
-            f"{label} folder",
-            [("1", "Browse…"), ("2", "Type a path"), ("3", "Browse here (shows file sizes)"), ("b", "Back")],
-        )
+        ui.menu(f"{label} folder", [("1", "Browse…"), ("2", "Type a path"), ("b", "Back")])
         choice = ask("Choice: ").strip()
         if choice.lower() == "b":
             return None
         if choice == "1":
-            picked = browse(f"Select {label} directory")
+            picked = browse(f"Select {label} directory", initialdir=recall_pc_dir(label))
             if picked:
-                return picked
-            continue
-        if choice == "3":
-            picked = traverse(None, ask=ask)
-            if picked:
+                remember(key, picked)
                 return picked
             continue
         if choice == "2":
             typed = os.path.expanduser(ask("Path: ").strip().strip('"'))
             if os.path.isdir(typed):
+                remember(key, os.path.abspath(typed))
                 return os.path.abspath(typed)
             ui.warn("That path is not a folder.")
             continue
-        ui.warn("Enter 1, 2, 3, or b.")
+        ui.warn("Enter 1, 2, or b.")
 
 
 def parse_ls_entries(output: str) -> tuple[list[str], int]:
@@ -509,9 +470,19 @@ def _toggle_ignore(ignored: set[str], rel: str) -> set[str]:
     return ignored
 
 
-def prompt_ignore_folders(source: Endpoint, adb: str | None, ask=ui.ask) -> list[str] | None:
-    ignored: set[str] = set()
+def prompt_ignore_folders(
+    source: Endpoint, adb: str | None, ask=ui.ask, initial: list[str] | None = None
+) -> list[str] | None:
+    ignored: set[str] = set(initial or [])
     current = ""
+    known_sizes: dict[str, int] = {}  # relpath -> bytes, for files and folders we have seen
+    source_total: int | None = None
+
+    def size_of(rel: str) -> int:
+        if rel not in known_sizes:
+            known_sizes[rel] = path_bytes(source, rel, adb)
+        return known_sizes[rel]
+
     while True:
         dirs = list_child_directory_names(source, current, adb)
         if dirs is None:
@@ -525,15 +496,36 @@ def prompt_ignore_folders(source: Endpoint, adb: str | None, ask=ui.ask) -> list
             os.path.join(source.path, *current.split("/")) if source.kind == "local"
             else join_mtp_path(source.path, current)
         )
+        files = list_child_files(source, current, adb)
+        dir_sizes = child_folder_sizes(source, current, dirs, adb)
+        for name, size in files:
+            known_sizes[join_relpath(current, name)] = size
+        for name, size in dir_sizes.items():
+            known_sizes[join_relpath(current, name)] = size
+        if source_total is None:
+            ui.hint("Measuring the total size…")
+            source_total = path_bytes(source, "", adb)
+        to_copy = max(0, source_total - sum(size_of(rel) for rel in ignored))
+        shown_files = ui.ordered_files(files, ui.SKIP_FILE_LIMIT)
+        skipped_files = {
+            name for name, _size in shown_files if is_ignored(join_relpath(current, name), list(ignored))
+        }
         ui.ignore_listing(
             display,
             dirs,
             labels,
             at_root=not current,
-            dir_sizes=child_folder_sizes(source, current, dirs, adb),
-            files=list_child_files(source, current, adb),
+            dir_sizes=dir_sizes,
+            files=files,
+            skipped_files=skipped_files,
+            totals=(to_copy, source_total),
         )
-        action, number = parse_ignore_choice(ask("Choice: "))
+        raw_choice = ask("Choice: ")
+        action, number = parse_ignore_choice(raw_choice)
+        typed_name = raw_choice.strip()
+        if action == "unknown" and any(name == typed_name for name, _size in files):
+            ignored = _toggle_ignore(ignored, join_relpath(current, typed_name))
+            continue
         if action == "done":
             return prune_ignore_prefixes(list(ignored))
         if action == "back":
@@ -551,8 +543,12 @@ def prompt_ignore_folders(source: Endpoint, adb: str | None, ask=ui.ask) -> list
                 current = "/".join(current.split("/")[:-1])
             continue
         if action == "open" and number is not None:
+            if len(dirs) < number <= len(dirs) + len(shown_files):
+                file_name = shown_files[number - len(dirs) - 1][0]
+                ignored = _toggle_ignore(ignored, join_relpath(current, file_name))
+                continue
             if not (1 <= number <= len(dirs)):
-                ui.warn("Enter a folder number from the list.")
+                ui.warn("Enter a number from the list.")
                 continue
             name = dirs[number - 1]
             rel = join_relpath(current, name)
@@ -563,7 +559,79 @@ def prompt_ignore_folders(source: Endpoint, adb: str | None, ask=ui.ask) -> list
             elif next_action in ("skip", "unskip"):
                 ignored = _toggle_ignore(ignored, rel)
             continue
-        ui.warn("Type a folder number, 0 when finished, or b to go back.")
+        ui.warn("Type a folder or file number, 0 when finished, or b to go back.")
+
+
+_WINDOWS_BAD_NAME_CHARS = '<>:"|?*'
+
+
+def folder_name_problem(name: str, windows_rules: bool = False) -> str:
+    """Why ``name`` can't be a single folder name, or "" if it is fine."""
+    if not name:
+        return "Type a name."
+    if name in (".", ".."):
+        return "That is not a folder name."
+    if "/" in name or "\\" in name:
+        return "A folder name can't contain / or \\."
+    if any(ord(ch) < 32 for ch in name):
+        return "A folder name can't contain control characters."
+    if windows_rules:
+        bad = sorted({ch for ch in name if ch in _WINDOWS_BAD_NAME_CHARS})
+        if bad:
+            return f"Windows folders can't contain {' '.join(bad)}"
+        if name.endswith((" ", ".")):
+            return "Windows folders can't end with a space or a dot."
+    return ""
+
+
+def dest_folder_exists(dest: Endpoint, name: str, adb: str | None) -> bool | None:
+    """Does ``name`` exist inside the destination folder? None if we can't tell."""
+    if dest.kind == "local":
+        return os.path.isdir(os.path.join(dest.path, name))
+    if not adb or not dest.device:
+        return None
+    return remote_dir_exists(adb, dest.device, join_mtp_path(dest.path, name))
+
+
+def prompt_dest_folder(
+    dest: Endpoint, prefix: str, adb: str | None, ask=ui.ask, exists=dest_folder_exists
+) -> str | None:
+    """Ask what to do when the folder FileSync would copy into does not exist yet.
+
+    Returns the folder name to use ("" means copy straight into the destination),
+    or None if the user goes back. Nothing is asked when the folder already exists
+    (or we can't tell), so reruns resume exactly as before.
+    """
+    if not prefix or exists(dest, prefix, adb) is not False:
+        return prefix
+    windows_rules = dest.kind == "local" and (os.name == "nt" or dest.path.startswith("/mnt/"))
+    while True:
+        ui.menu(
+            f'Folder "{prefix}" does not exist in {dest.path}',
+            [
+                ("1", f'Create "{prefix}"'),
+                ("2", "Use a different name"),
+                ("3", "Copy straight into this folder (no new folder)"),
+                ("b", "Back"),
+            ],
+        )
+        answer = ask("Choice: ").strip().lower()
+        if answer == "1":
+            return prefix
+        if answer == "2":
+            name = ask("Folder name: ").strip().strip('"')
+            if not name:
+                continue
+            problem = folder_name_problem(name, windows_rules)
+            if problem:
+                ui.warn(problem)
+                continue
+            return name
+        if answer == "3":
+            return ""
+        if answer == "b":
+            return None
+        ui.warn("Enter 1, 2, 3, or b.")
 
 
 def wrapped_dest(dest: Endpoint, prefix: str) -> Endpoint:
@@ -596,8 +664,19 @@ def prompt_reuse_dest(last_dest: Endpoint, ask=ui.ask) -> str:
         ui.warn("Enter 1, 2, or b.")
 
 
-def prompt_next(ask=ui.ask) -> str:
-    """After a copy: another folder or quit."""
+def prompt_next(ask=ui.ask, retry: str | None = None) -> str:
+    """After a copy: retry it (when it did not finish), copy another folder, or quit."""
+    if retry:
+        ui.menu("Next", [("1", retry), ("2", "Copy another folder"), ("3", "Quit")])
+        while True:
+            answer = ask("Choice: ").strip().lower()
+            if answer in ("1", "r", "retry"):
+                return "retry"
+            if answer in ("2", "again"):
+                return "again"
+            if answer in ("3", "q", "quit"):
+                return "quit"
+            ui.warn("Enter 1, 2, or 3.")
     ui.menu(
         "Next",
         [
@@ -612,6 +691,70 @@ def prompt_next(ask=ui.ask) -> str:
         if answer in ("2", "3", "q", "quit"):
             return "quit"
         ui.warn("Enter 1 or 2.")
+
+
+def prompt_resume(job: dict, ask=ui.ask) -> str:
+    """At start-up: a copy from last time did not finish. retry / new / forget."""
+    source, dest = job_endpoints(job)
+    target = wrapped_dest(dest, job.get("prefix") or "")
+    ui.warn(f"The last copy did not finish ({job.get('at', 'earlier')}).")
+    ui.info(f"From:  {ui.format_endpoint(source)}")
+    ui.info(f"To:    {ui.format_endpoint(target)}")
+    ui.menu(
+        "Last copy",
+        [
+            ("1", retry_label(int(job.get("failed") or 0), bool(job.get("stopped")))),
+            ("2", "Start a new copy (ask again next time)"),
+            ("3", "Forget it"),
+        ],
+    )
+    while True:
+        answer = ask("Choice: ").strip().lower()
+        if answer in ("1", "r", "retry"):
+            return "retry"
+        if answer in ("2", "n", "new"):
+            return "new"
+        if answer in ("3", "f", "forget"):
+            return "forget"
+        ui.warn("Enter 1, 2, or 3.")
+
+
+def resume_job(job: dict, adb_resolver=None, list_devices=None) -> tuple | None:
+    """Rebuild (source, dest, adb, ignore_prefixes, prefix) from a saved job.
+
+    Phone serials are re-checked: the same phone is used if it is connected, or the
+    only connected phone. Returns None (after saying why) if it can't be resumed.
+    """
+    source, dest = job_endpoints(job)
+    adb = None
+    if "mtp" in (source.kind, dest.kind):
+        adb = (adb_resolver or resolve_adb_or_prompt)()
+        if adb is None:
+            return None
+        try:
+            output = (list_devices or _adb_devices_output)(adb)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            ui.error(f"Error listing devices: {exc}")
+            return None
+        serials = [serial for serial, _model in parse_devices(output)]
+        if not serials:
+            ui.warn("No phone found. Connect it (check the cable and USB debugging), then try again.")
+            return None
+        for endpoint in (source, dest):
+            if endpoint.kind != "mtp":
+                continue
+            if endpoint.device in serials:
+                continue
+            if len(serials) == 1:
+                endpoint.device = serials[0]
+            else:
+                ui.warn(f"Phone {endpoint.device} is not connected.")
+                return None
+    return source, dest, adb, list(job.get("ignore") or []), job.get("prefix") or ""
+
+
+def _adb_devices_output(adb: str) -> str:
+    return subprocess.check_output([adb, "devices", "-l"], encoding="utf-8", errors="replace")
 
 
 def confirm_copy(
@@ -643,87 +786,133 @@ def confirm_copy(
         ui.warn("Enter 1, 2, or b.")
 
 
+def choose_skips_and_destination(
+    source: Endpoint,
+    source_adb: str | None,
+    last_dest: Endpoint | None,
+    last_dest_adb: str | None,
+    last_mtp_dest: str,
+) -> tuple[list[str], Endpoint, str | None] | None:
+    """Ask what to skip, then where to copy to. None means go back to choosing the source.
+
+    A failed destination (no phone connected, nothing picked) only repeats the
+    destination question, and Back from it returns to the skip question with the
+    earlier skips kept, so nothing already chosen is lost.
+    """
+    ignore_prefixes: list[str] = []
+    while True:
+        ignore_mode = prompt_ignore_mode()
+        if ignore_mode == "back":
+            return None
+        if ignore_mode == "ignore":
+            chosen = prompt_ignore_folders(source, source_adb, initial=ignore_prefixes)
+            if chosen is None:
+                continue
+            ignore_prefixes = chosen
+        else:
+            ignore_prefixes = []
+
+        while True:
+            dest: Endpoint | None
+            dest_adb: str | None
+            if last_dest and last_dest.path:
+                reuse = prompt_reuse_dest(last_dest)
+                if reuse == "back":
+                    break
+                if reuse == "same":
+                    dest, dest_adb = last_dest, last_dest_adb
+                else:
+                    dest, dest_adb = _prompt_endpoint("destination", allow_back=True, start_mtp=last_mtp_dest)
+            else:
+                dest, dest_adb = _prompt_endpoint("destination", allow_back=True, start_mtp=last_mtp_dest)
+            if dest is None:
+                break  # Back: return to the skip question
+            if not dest.path:
+                ui.warn("No destination chosen. Your source and skipped items are kept, so pick the destination again.")
+                last_dest = None  # don't offer a destination that just failed
+                continue
+            ui.info(f"Dest:   {ui.format_endpoint(dest)}")
+            return ignore_prefixes, dest, dest_adb
+
+
 def main() -> None:
     load_env_file()
     run_id = datetime.now().strftime("%d %B %Y - %H:%M:%S")
     ui.header("FileSync", run_id)
-    ui.hint("Copy files phone ↔ PC and keep original dates.")
+    ui.hint("Copy files phone ↔ PC and keep original timestamps.")
 
     last_dest: Endpoint | None = None
     last_dest_adb: str | None = None
-    last_mtp_source = MTP_ROOT
-    last_mtp_dest = MTP_ROOT
+    last_mtp_source = recall("phone_source") or MTP_ROOT
+    last_mtp_dest = recall("phone_destination") or MTP_ROOT
+
+    retry_job: dict | None = None
+    saved_job = load_job()
+    if saved_job is not None:
+        choice = prompt_resume(saved_job)
+        if choice == "retry":
+            retry_job = saved_job
+        elif choice == "forget":
+            clear_job()
+            ui.info("Forgot it.")
 
     while True:
-        source, source_adb = _prompt_endpoint("source", start_mtp=last_mtp_source)
-        if source is None or not source.path:
-            ui.warn("Invalid directories selected, please try again.")
-            continue
-        ui.info(f"Source: {ui.format_endpoint(source)}")
-        if source.kind == "mtp":
-            last_mtp_source = source.path
-
-        ignore_mode = prompt_ignore_mode()
-        if ignore_mode == "back":
-            continue
-        ignore_prefixes: list[str] = []
-        if ignore_mode == "ignore":
-            chosen = prompt_ignore_folders(source, source_adb)
-            if chosen is None:
-                continue
-            ignore_prefixes = chosen
-
-        dest: Endpoint | None
-        dest_adb: str | None
-        if last_dest and last_dest.path:
-            reuse = prompt_reuse_dest(last_dest)
-            if reuse == "back":
-                continue
-            if reuse == "same":
-                dest, dest_adb = last_dest, last_dest_adb
-                ui.info(f"Dest:   {ui.format_endpoint(dest)}")
-            else:
-                dest, dest_adb = _prompt_endpoint(
-                    "destination",
-                    allow_back=True,
-                    start_mtp=last_mtp_dest,
-                )
-                if dest is None:
-                    continue
-                ui.info(f"Dest:   {ui.format_endpoint(dest) if dest.path else '(none)'}")
+        resumed = None
+        retry_text: str | None = None
+        if retry_job is not None:
+            resumed = resume_job(retry_job)
+            retry_job = None
+        if resumed is not None:
+            source, dest, adb, ignore_prefixes, prefix = resumed
+            source_adb = dest_adb = adb
+            ui.info(f"Source: {ui.format_endpoint(source)}")
+            ui.info(f"Dest:   {ui.format_endpoint(wrapped_dest(dest, prefix))}")
+            last_dest, last_dest_adb = dest, dest_adb
         else:
-            dest, dest_adb = _prompt_endpoint(
-                "destination",
-                allow_back=True,
-                start_mtp=last_mtp_dest,
-            )
-            if dest is None:
+            source, source_adb = _prompt_endpoint("source", start_mtp=last_mtp_source)
+            if source is None or not source.path:
+                ui.warn("Invalid directories selected, please try again.")
                 continue
-            ui.info(f"Dest:   {ui.format_endpoint(dest) if dest.path else '(none)'}")
+            ui.info(f"Source: {ui.format_endpoint(source)}")
+            if source.kind == "mtp":
+                last_mtp_source = source.path
+                remember("phone_source", source.path)
 
-        if not dest or not dest.path:
-            ui.warn("Invalid directories selected, please try again.")
-            continue
-        last_dest = dest
-        last_dest_adb = dest_adb
-        if dest.kind == "mtp":
-            last_mtp_dest = dest.path
+            picked = choose_skips_and_destination(source, source_adb, last_dest, last_dest_adb, last_mtp_dest)
+            if picked is None:
+                continue
+            ignore_prefixes, dest, dest_adb = picked
+            last_dest = dest
+            last_dest_adb = dest_adb
+            if dest.kind == "mtp":
+                last_mtp_dest = dest.path
+                remember("phone_destination", dest.path)
 
-        prefix = dest_prefix_for(source)
-        if source.kind == "local" and dest.kind == "mtp" and load_manifest(source.path) is None:
-            ui.warn(
-                "No .filesync-manifest.json in this PC folder. "
-                "Using Windows file dates as fallback."
-            )
-        adb = dest_adb or source_adb
-        if (source.kind == "mtp" or dest.kind == "mtp") and adb is None:
-            adb = resolve_adb_or_prompt()
-            if adb is None:
+        if resumed is None:
+            prefix = dest_prefix_for(source)
+            if source.kind == "local" and dest.kind == "mtp" and load_manifest(source.path) is None:
+                ui.warn(
+                    "No .filesync-manifest.json in this PC folder. "
+                    "Using Windows file dates as fallback."
+                )
+            adb = dest_adb or source_adb
+            if (source.kind == "mtp" or dest.kind == "mtp") and adb is None:
+                adb = resolve_adb_or_prompt()
+                if adb is None:
+                    continue
+            prefix = prompt_dest_folder(dest, prefix, adb)
+            if prefix is None:
                 continue
         ui.hint("Counting files and size…")
         stats = source_job_stats(
             source, adb, ignore_prefixes, dest=dest, dest_prefix=prefix
         )
+        removed, freed = remove_stale_partials(dest, prefix, adb, stats.get("stale_partials") or {})
+        if removed:
+            ui.info(
+                f"Removed {removed:,} unusable half-copied file{'s' if removed != 1 else ''} "
+                f"({ui.format_size(freed)}) from an earlier attempt. Finished files are kept."
+            )
         need = int(stats.get("copy_bytes") or 0)
         space = None
         if need > 0:
@@ -777,8 +966,14 @@ def main() -> None:
                     "elapsed_seconds": 0.0,
                 }
             ui.summary(counts)
+            record_result(source, dest, prefix, ignore_prefixes, counts)
+            if needs_retry(counts):
+                retry_text = retry_label(int(counts.get("failed") or 0), bool(counts.get("stopped")))
 
-        action = prompt_next()
+        action = prompt_next(retry=retry_text)
+        if action == "retry":
+            retry_job = load_job()
+            continue
         if action == "quit":
             break
 

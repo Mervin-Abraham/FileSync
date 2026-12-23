@@ -312,3 +312,49 @@ def test_transfer_kills_adb_when_interrupted(mock_popen):
     proc.kill.assert_called_once()
     proc.wait.assert_called_once()
     assert proc not in adb_mod._active_transfers
+
+
+@patch("filesync.adb.run_shell")
+def test_remote_dir_exists_reads_marker_not_exit_status(mock_run_shell):
+    from filesync.adb import remote_dir_exists
+
+    cases = (
+        ("FILESYNC_DIR_YES\n", 0, True),
+        ("FILESYNC_DIR_NO\n", 0, False),
+        ("", 1, None),  # adb itself failed: "no devices/emulators found" exits 1 too
+        ("", 255, None),
+    )
+    for out, code, expected in cases:
+        mock_run_shell.return_value = MagicMock(returncode=code, stdout=out, stderr="")
+        assert remote_dir_exists("adb", "S", "/sdcard/x") is expected
+
+
+def test_connection_loss_detection_and_adb_error_message():
+    import subprocess
+
+    from filesync.adb import AdbTransferError, looks_like_connection_loss
+
+    assert looks_like_connection_loss("adb.exe: device offline")
+    assert looks_like_connection_loss("error: no devices/emulators found")
+    assert looks_like_connection_loss("adb: error: failed to get feature set: device unauthorized")
+    assert not looks_like_connection_loss("adb: error: failed to copy 'x' to '/sdcard/y': remote secure_mkdirs failed")
+    assert not looks_like_connection_loss("")
+
+    err = AdbTransferError(
+        1, ["adb", "-s", "S", "push", "a", "b"], output="", stderr="adb: error: failed to copy 'a' to 'b': No space left on device\n"
+    )
+    assert isinstance(err, subprocess.CalledProcessError)
+    assert str(err) == "adb push failed: adb: error: failed to copy 'a' to 'b': No space left on device"
+    assert "exit status 7" in str(AdbTransferError(7, ["adb", "-s", "S", "pull", "a", "b"]))
+
+
+@patch("filesync.adb.run_shell")
+def test_list_remote_file_sizes_is_relative_and_none_on_failure(mock_run_shell):
+    from filesync.adb import list_remote_file_sizes
+
+    mock_run_shell.return_value = MagicMock(
+        returncode=0, stdout="100 /sdcard/Movies/Binge/A/x.mkv\n7 /sdcard/Movies/Binge/y.mp4\n", stderr=""
+    )
+    assert list_remote_file_sizes("adb", "S", "/sdcard/Movies/Binge/") == {"A/x.mkv": 100, "y.mp4": 7}
+    mock_run_shell.return_value = MagicMock(returncode=1, stdout="", stderr="no devices")
+    assert list_remote_file_sizes("adb", "S", "/sdcard/x") is None

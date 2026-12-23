@@ -11,8 +11,9 @@ import subprocess
 import sys
 import threading
 
+from filesync.control import control
 from filesync.paths import normalize_relpath
-from filesync.sizes import parse_du_sk
+from filesync.sizes import parse_du_sk, parse_stat_paths
 
 
 
@@ -226,23 +227,63 @@ def terminate_active_transfers() -> None:
             pass
 
 
-def _run_transfer(argv: list[str]) -> None:
+_CONNECTION_LOSS_HINTS = (
+    "no devices",
+    "device offline",
+    "device not found",
+    "error: closed",
+    "protocol fault",
+    "unauthorized",
+    "device still authorizing",
+    "failed to get feature set",
+)
+
+
+def looks_like_connection_loss(message: str) -> bool:
+    """True if an adb error message means the phone went away (cable, offline, unauthorized)."""
+    lowered = (message or "").lower()
+    return any(hint in lowered for hint in _CONNECTION_LOSS_HINTS)
+
+
+def _adb_detail(stderr: str | None, stdout: str | None) -> str:
+    """The most useful line of adb's output: the last one that mentions an error, else the last line."""
+    lines = [line.strip() for line in ((stderr or "") + "\n" + (stdout or "")).splitlines() if line.strip()]
+    if not lines:
+        return ""
+    errors = [line for line in lines if "error" in line.lower() or "failed" in line.lower()]
+    return (errors or lines)[-1][:300]
+
+
+class AdbTransferError(subprocess.CalledProcessError):
+    """``adb push``/``pull`` failed. The message carries adb's own reason."""
+
+    def __str__(self) -> str:
+        verb = self.cmd[3] if isinstance(self.cmd, (list, tuple)) and len(self.cmd) > 3 else "transfer"
+        detail = _adb_detail(self.stderr, self.output) or f"exit status {self.returncode}"
+        return f"adb {verb} failed: {detail}"
+
+
+def _run_transfer(argv: list[str], stdin=None, stdout=None) -> None:
     """Run adb push/pull without printing raw byte counts to the console.
 
-    The process is tracked so ``terminate_active_transfers`` can stop it on Ctrl+C.
+    The process is tracked so ``terminate_active_transfers`` can stop it on Ctrl+C
+    or pause. ``stdin`` / ``stdout`` may be open binary files (resume transfers).
     """
     proc = subprocess.Popen(
         argv,
-        stdout=subprocess.PIPE,
+        stdin=stdin,
+        stdout=stdout if stdout is not None else subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        text=stdout is None,
+        encoding="utf-8" if stdout is None else None,
+        errors="replace" if stdout is None else None,
     )
     with _active_lock:
         _active_transfers.add(proc)
     try:
-        stdout, stderr = proc.communicate()
+        if control.paused:  # a pause arrived just before this process was tracked
+            proc.kill()
+        out, err = proc.communicate()
     except BaseException:
         # Like subprocess.run: never leave adb running if we are interrupted (Ctrl+C).
         proc.kill()
@@ -252,7 +293,12 @@ def _run_transfer(argv: list[str]) -> None:
         with _active_lock:
             _active_transfers.discard(proc)
     if proc.returncode != 0:
-        raise subprocess.CalledProcessError(proc.returncode, argv, output=stdout, stderr=stderr)
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", "replace")
+        raise AdbTransferError(proc.returncode, argv, output=out if isinstance(out, str) else "", stderr=err)
+
+
+control.set_killer(terminate_active_transfers)
 
 
 def push(adb: str, serial: str, local: str, remote: str) -> None:
@@ -261,6 +307,41 @@ def push(adb: str, serial: str, local: str, remote: str) -> None:
 
 def pull(adb: str, serial: str, remote: str, local: str) -> None:
     _run_transfer([adb, "-s", serial, "pull", remote, local_path_for_adb(adb, local)])
+
+
+def push_from_offset(adb: str, serial: str, local: str, remote: str, offset: int) -> None:
+    """Append ``local[offset:]`` to a phone file, so a half-copied push can continue.
+
+    ``adb push`` cannot start in the middle of a file, so the rest is streamed
+    into ``cat >>`` through ``adb exec-in``. The phone file must already hold
+    exactly the first ``offset`` bytes.
+    """
+    with open(local, "rb") as handle:
+        handle.seek(offset)
+        _run_transfer([adb, "-s", serial, "exec-in", f"cat >> {shlex.quote(remote)}"], stdin=handle)
+
+
+def pull_from_offset(adb: str, serial: str, remote: str, local: str, offset: int) -> None:
+    """Append ``remote[offset:]`` to a PC file, so a half-copied pull can continue.
+
+    The PC file is cut to exactly ``offset`` bytes first, then the rest is read
+    with ``adb exec-out tail -c +N`` (1-based).
+    """
+    with open(local, "r+b") as handle:
+        handle.truncate(offset)
+    with open(local, "ab") as handle:
+        _run_transfer(
+            [adb, "-s", serial, "exec-out", f"tail -c +{offset + 1} {shlex.quote(remote)}"],
+            stdout=handle,
+        )
+
+
+def truncate_remote(adb: str, serial: str, remote: str, size: int) -> bool:
+    """Cut a phone file to ``size`` bytes. True if the phone confirms the new size."""
+    quoted = shlex.quote(remote)
+    script = f"truncate -s {int(size)} {quoted} 2>/dev/null || dd if=/dev/null of={quoted} bs=1 seek={int(size)} count=0 2>/dev/null"
+    run_shell(adb, serial, ["sh", "-c", script])
+    return remote_size(adb, serial, remote) == size
 
 
 def remove_remote(adb: str, serial: str, remote: str) -> None:
@@ -277,6 +358,44 @@ def remote_exists(adb: str, serial: str, remote: str) -> bool:
     result = run_shell(adb, serial, build_shell_command("ls", remote))
     text = (result.stderr or "") + (result.stdout or "")
     return "No such file or directory" not in text
+
+
+def remote_dir_exists(adb: str, serial: str, remote: str) -> bool | None:
+    """True/False if the phone folder exists, None if the phone could not answer.
+
+    adb itself also exits with 1 when no phone is connected, so the answer is read
+    from a marker the shell prints, never from the exit status.
+    """
+    script = f"if [ -d {shlex.quote(remote)} ]; then echo FILESYNC_DIR_YES; else echo FILESYNC_DIR_NO; fi"
+    result = run_shell(adb, serial, ["sh", "-c", script])
+    output = result.stdout or ""
+    if "FILESYNC_DIR_YES" in output:
+        return True
+    if "FILESYNC_DIR_NO" in output:
+        return False
+    return None
+
+
+def online_serials(adb: str) -> set[str]:
+    """Serials of phones adb currently sees as ready. Empty if adb can't be run."""
+    try:
+        output = subprocess.check_output([adb, "devices"], encoding="utf-8", errors="replace", timeout=15)
+    except (subprocess.SubprocessError, OSError):
+        return set()
+    return {serial for serial, _model in parse_devices(output)}
+
+
+def list_remote_file_sizes(adb: str, serial: str, root: str) -> dict[str, int] | None:
+    """{relative path: bytes} of every file under a phone folder, or None if it can't be read."""
+    result = run_shell(
+        adb,
+        serial,
+        build_shell_command("find", root, "-type", "f", "-exec", "stat", "-c", "%s %n", "{}", "+"),
+    )
+    output = result.stdout or ""
+    if result.returncode != 0 and not output.strip():
+        return None
+    return {normalize_relpath(path, root=root): size for path, size in parse_stat_paths(output)}
 
 
 def remote_size(adb: str, serial: str, remote: str) -> int | None:

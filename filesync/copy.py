@@ -13,8 +13,16 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from filesync.adb import (
+    AdbTransferError,
+    build_shell_command,
+    pull_from_offset,
+    push_from_offset,
+    truncate_remote,
     ensure_remote_parent,
     list_remote_files,
+    list_remote_file_sizes,
+    looks_like_connection_loss,
+    online_serials,
     pull,
     push,
     remote_exists,
@@ -36,8 +44,9 @@ from filesync.manifest import (
     save_manifest,
     upsert_file,
 )
-from filesync.paths import folder_basename, is_ignored, join_relpath, normalize_relpath
-from filesync.sizes import local_tree_size
+from filesync.control import KeyListener, control
+from filesync.paths import folder_basename, is_ignored, join_relpath, natural_key, normalize_relpath
+from filesync.sizes import parse_stat_paths, local_tree_size
 from filesync.times import (
     FileTimes,
     read_android_times,
@@ -53,7 +62,7 @@ from filesync.tuner import (
     probe_optimal_jobs,
     should_probe,
 )
-from filesync.ui import error as ui_error, hint as ui_hint, sync_progress, warn as ui_warn
+from filesync.ui import error as ui_error, hint as ui_hint, info as ui_info, sync_progress, warn as ui_warn
 
 
 @dataclass
@@ -84,8 +93,8 @@ def list_source_files(source: Endpoint, adb: str | None) -> list[str]:
                     continue
                 full_path = os.path.join(dirpath, filename)
                 files.append(normalize_relpath(full_path, root=source.path))
-        return sorted(files)
-    return list_remote_files(adb, source.device, source.path)
+        return sorted(files, key=natural_key)
+    return sorted(list_remote_files(adb, source.device, source.path), key=natural_key)
 
 
 def source_size(source: Endpoint, relpath: str, adb: str | None) -> int:
@@ -204,6 +213,31 @@ def _verify_remote_size(adb: str, serial: str, remote: str, expected_size: int |
         raise OSError(f"size mismatch after copy: expected {expected_size}, got {actual}")
 
 
+RESUME_ALIGN = 1024 * 1024
+
+
+def _resume_offset(partial_size: int | None, expected_size: int | None) -> int:
+    """Where to continue a half-copied file, or 0 to start over.
+
+    A whole number of MiB below what is on disk, so a torn last write is dropped.
+    A partial that already has every byte is kept as is (it only needs renaming).
+    """
+    if not partial_size or not expected_size or partial_size > expected_size:
+        return 0
+    if partial_size == expected_size:
+        return expected_size
+    return ((partial_size - 1) // RESUME_ALIGN) * RESUME_ALIGN
+
+
+def _keeps_partial(exc: BaseException) -> bool:
+    """Pause, Ctrl+C and a lost phone leave a half-copied file to resume; real errors remove it."""
+    return (
+        control.paused
+        or isinstance(exc, KeyboardInterrupt)
+        or looks_like_connection_loss(str(exc))
+    )
+
+
 def _abort_if_stopped(stop: threading.Event | None) -> None:
     if stop is not None and stop.is_set():
         raise KeyboardInterrupt()
@@ -216,29 +250,6 @@ def _cleanup_incomplete_transfer(dest: Endpoint, dest_relpath: str, adb: str | N
     remote = _partial_path(_remote_path(dest.path, dest_relpath))
     if adb and dest.device:
         remove_remote(adb, dest.device, remote)
-
-
-def cleanup_stale_partials(dest: Endpoint, dest_prefix: str, adb: str | None) -> None:
-    """Remove leftover partial files after stop, disconnect, or crash."""
-    try:
-        if dest.kind == "local":
-            root = dest.path
-            if dest_prefix:
-                root = os.path.join(dest.path, *dest_prefix.split("/"))
-            if not os.path.isdir(root):
-                return
-            for dirpath, _dirnames, filenames in os.walk(root):
-                for filename in filenames:
-                    if filename.endswith(PARTIAL_SUFFIX):
-                        _remove_if_exists(os.path.join(dirpath, filename))
-            return
-        if not adb or not dest.device:
-            return
-        root = _remote_path(dest.path, dest_prefix) if dest_prefix else dest.path.rstrip("/")
-        command = f"find {shlex.quote(root)} -type f -name '*{PARTIAL_SUFFIX}' -delete 2>/dev/null"
-        run_shell(adb, dest.device, ["sh", "-c", command])
-    except OSError:
-        pass
 
 
 PROGRESS_POLL_SECONDS = 1.0
@@ -290,16 +301,18 @@ def copy_bytes(
     expected_size: int | None = None,
     stop: threading.Event | None = None,
     on_progress: Callable[[int], None] | None = None,
-) -> None:
+) -> int:
     """Copy file bytes without exposing a truncated file at the final path.
 
-    Data is written to a sibling ``*.filesync.partial`` path first. The
-    destination file is only replaced once the transfer completes and the
-    byte count matches the source. On failure, cancel, or disconnect the
-    partial file is removed and any previous good copy at the final path is
-    left untouched.
+    Data is written to a sibling ``*.filesync.partial`` path first, first byte to
+    last. The destination file is only replaced once the transfer completes and
+    the byte count matches the source. A real error removes the partial file and
+    leaves any previous good copy untouched. Pause, Ctrl+C and a lost phone keep
+    it, and the next call continues from where it stopped (phone routes only).
+    Returns how many bytes were already there and did not need sending again.
     """
     dest_relpath = relpath if dest_relpath is None else dest_relpath
+    resumed = 0
     if source.kind == "local" and dest.kind == "local":
         src_path = _local_path(source, relpath)
         dst_path = _local_path(dest, dest_relpath)
@@ -321,31 +334,60 @@ def copy_bytes(
         remote = _remote_path(dest.path, dest_relpath)
         remote_partial = _partial_path(remote)
         ensure_remote_parent(adb, dest.device, remote)
-        remove_remote(adb, dest.device, remote_partial)
+        offset = _resume_offset(remote_size(adb, dest.device, remote_partial), expected_size)
+        if offset and offset < (expected_size or 0) and not truncate_remote(adb, dest.device, remote_partial, offset):
+            offset = 0
         try:
-            with _SizeWatcher(lambda: remote_size(adb, dest.device, remote_partial), on_progress):
-                push(adb, dest.device, _local_path(source, relpath), remote_partial)
+            resumed = offset
+            if offset and offset < (expected_size or 0):
+                try:
+                    with _SizeWatcher(lambda: remote_size(adb, dest.device, remote_partial), on_progress):
+                        push_from_offset(adb, dest.device, _local_path(source, relpath), remote_partial, offset)
+                except AdbTransferError as exc:
+                    if _keeps_partial(exc):
+                        raise
+                    resumed = offset = 0  # continuing did not work here: send the whole file again
+            if not offset:
+                remove_remote(adb, dest.device, remote_partial)
+                with _SizeWatcher(lambda: remote_size(adb, dest.device, remote_partial), on_progress):
+                    push(adb, dest.device, _local_path(source, relpath), remote_partial)
             _abort_if_stopped(stop)
             _verify_remote_size(adb, dest.device, remote_partial, expected_size)
             rename_remote(adb, dest.device, remote_partial, remote)
-        except BaseException:
-            remove_remote(adb, dest.device, remote_partial)
+        except BaseException as exc:
+            if not _keeps_partial(exc):
+                remove_remote(adb, dest.device, remote_partial)
             raise
     elif source.kind == "mtp" and dest.kind == "local":
         dst_path = _local_path(dest, dest_relpath)
         partial = _partial_path(dst_path)
-        _remove_if_exists(partial)
+        if ensure_dirs:
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        has_partial = os.path.exists(partial)
+        offset = _resume_offset(os.path.getsize(partial) if has_partial else None, expected_size)
+        if has_partial and not offset:
+            _remove_if_exists(partial)
         try:
-            if ensure_dirs:
-                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-            with _SizeWatcher(lambda: os.path.getsize(partial), on_progress):
-                pull(adb, source.device, _remote_path(source.path, relpath), partial)
+            remote_src = _remote_path(source.path, relpath)
+            resumed = offset
+            if offset and offset < (expected_size or 0):
+                try:
+                    with _SizeWatcher(lambda: os.path.getsize(partial), on_progress):
+                        pull_from_offset(adb, source.device, remote_src, partial, offset)
+                except AdbTransferError as exc:
+                    if _keeps_partial(exc):
+                        raise
+                    resumed = offset = 0  # continuing did not work here: fetch the whole file again
+                    _remove_if_exists(partial)
+            if not offset:
+                with _SizeWatcher(lambda: os.path.getsize(partial), on_progress):
+                    pull(adb, source.device, remote_src, partial)
             _abort_if_stopped(stop)
             _verify_local_size(partial, expected_size)
             _replace_with_retry(partial, dst_path)
             partial = ""
-        except BaseException:
-            if partial:
+        except BaseException as exc:
+            if partial and not _keeps_partial(exc):
                 _remove_if_exists(partial)
             raise
     else:
@@ -369,6 +411,7 @@ def copy_bytes(
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+    return resumed
 
 
 def apply_times(dest: Endpoint, relpath: str, record: FileRecord, adb: str | None) -> None:
@@ -412,6 +455,7 @@ class FileOutcome:
     size: int = 0
     elapsed: float = 0.0
     error: str = ""
+    resumed: int = 0  # bytes that were already on the destination and not sent again
 
 
 class ManifestWriter:
@@ -486,6 +530,11 @@ def source_work_bytes(
         return 0
 
 
+def path_bytes(source: Endpoint, rel: str, adb: str | None) -> int:
+    """Total bytes of a file or folder (``rel`` relative to the source; "" is the whole source)."""
+    return _endpoint_tree_bytes(source, rel, adb)
+
+
 def _endpoint_tree_bytes(source: Endpoint, rel: str, adb: str | None) -> int:
     if source.kind == "local":
         path = _local_path(source, rel) if rel else source.path
@@ -496,41 +545,120 @@ def _endpoint_tree_bytes(source: Endpoint, rel: str, adb: str | None) -> int:
     return remote_tree_bytes(adb, source.device, remote) or 0
 
 
-def dest_matching_bytes(
-    dest: Endpoint,
-    dest_prefix: str,
-    source_relpaths: list[str] | set[str],
-    adb: str | None,
-) -> tuple[int, int, set[str]]:
-    """Source relpaths that already exist under dest (by relative path)."""
-    wanted = set(source_relpaths)
-    if not wanted:
-        return 0, 0, set()
+def source_file_sizes(source: Endpoint, relpaths: list[str] | set[str], adb: str | None) -> dict[str, int]:
+    """{relpath: bytes} for source files (used to tell a finished copy from a different file)."""
+    if source.kind == "local":
+        sizes: dict[str, int] = {}
+        for relpath in relpaths:
+            try:
+                sizes[relpath] = os.path.getsize(_local_path(source, relpath))
+            except OSError:
+                continue
+        return sizes
+    if not adb or not source.device:
+        return {}
+    listed = list_remote_file_sizes(adb, source.device, source.path) or {}
+    wanted = set(relpaths)
+    return {rel: size for rel, size in listed.items() if rel in wanted}
+
+
+def scan_dest_files(dest: Endpoint, dest_prefix: str, adb: str | None) -> dict[str, int]:
+    """{path relative to the copy folder: bytes} for every file already there (partials included)."""
+    sizes: dict[str, int] = {}
     if dest.kind == "local":
         root = os.path.join(dest.path, dest_prefix) if dest_prefix else dest.path
         if not os.path.isdir(root):
-            return 0, 0, set()
-        found: set[str] = set()
-        nbytes = 0
+            return sizes
         for dirpath, _dirnames, filenames in os.walk(root):
             for filename in filenames:
                 if filename == MANIFEST_NAME:
                     continue
                 full = os.path.join(dirpath, filename)
-                rel = normalize_relpath(full, root=root)
-                if rel not in wanted:
-                    continue
-                found.add(rel)
                 try:
-                    nbytes += os.path.getsize(full)
+                    sizes[normalize_relpath(full, root=root)] = os.path.getsize(full)
                 except OSError:
                     continue
-        return len(found), nbytes, found
+        return sizes
     if not adb or not dest.device:
-        return 0, 0, set()
+        return sizes
     remote = dest.path if not dest_prefix else _remote_path(dest.path, dest_prefix)
-    nbytes = remote_tree_bytes(adb, dest.device, remote) or 0
-    return 0, nbytes, set()
+    return list_remote_file_sizes(adb, dest.device, remote) or {}
+
+
+def dest_matching_bytes(
+    dest: Endpoint,
+    dest_prefix: str,
+    source_relpaths: list[str] | set[str],
+    adb: str | None,
+    source_sizes: dict[str, int] | None = None,
+    dest_sizes: dict[str, int] | None = None,
+) -> tuple[int, int, set[str]]:
+    """Source relpaths that already exist under dest with the same size as the source.
+
+    Partial files (``*.filesync.partial``) never match: they are resumed, and a
+    file that differs in size is copied again.
+    """
+    wanted = set(source_relpaths)
+    if not wanted:
+        return 0, 0, set()
+    source_sizes = source_sizes or {}
+    if dest_sizes is None:
+        dest_sizes = scan_dest_files(dest, dest_prefix, adb)
+    present = {rel: size for rel, size in dest_sizes.items() if rel in wanted}
+    found = {rel for rel, size in present.items() if source_sizes.get(rel, size) == size}
+    return len(found), sum(present[rel] for rel in found), found
+
+
+def classify_partials(
+    dest_sizes: dict[str, int],
+    source_sizes: dict[str, int],
+    to_copy: set[str] | list[str],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Split half-copied files into (resumable, stale), both {relpath: bytes on disk}.
+
+    Resumable: belongs to a file this copy still needs and is not bigger than the
+    source. Everything else (finished already, no longer wanted, too big) is stale.
+    Resumable keys are the final relpath (without the partial suffix); stale keys
+    keep the suffix, since that is the file to delete.
+    """
+    wanted = set(to_copy)
+    resumable: dict[str, int] = {}
+    stale: dict[str, int] = {}
+    for rel, size in dest_sizes.items():
+        if not rel.endswith(PARTIAL_SUFFIX):
+            continue
+        final = rel[: -len(PARTIAL_SUFFIX)]
+        limit = source_sizes.get(final)
+        if final in wanted and limit is not None and 0 < size <= limit:
+            resumable[final] = size
+        else:
+            stale[rel] = size
+    return resumable, stale
+
+
+def remove_stale_partials(
+    dest: Endpoint, dest_prefix: str, adb: str | None, stale: dict[str, int]
+) -> tuple[int, int]:
+    """Delete the given half-copied files. Returns (files removed, bytes freed); never raises."""
+    removed = 0
+    freed = 0
+    for rel, size in stale.items():
+        full_rel = join_relpath(dest_prefix, rel)
+        try:
+            if dest.kind == "local":
+                os.remove(_local_path(dest, full_rel))
+            elif adb and dest.device:
+                path = _remote_path(dest.path, full_rel)
+                remove_remote(adb, dest.device, path)
+                if remote_size(adb, dest.device, path) is not None:
+                    continue  # still there (phone busy or gone): don't claim it
+            else:
+                continue
+        except OSError:
+            continue
+        removed += 1
+        freed += size
+    return removed, freed
 
 
 def source_job_stats(
@@ -549,25 +677,43 @@ def source_job_stats(
             ignored += 1
         else:
             kept_paths.append(relpath)
-    nbytes = source_work_bytes(source, adb, ignore_prefixes)
+    all_paths = {normalize_relpath(path) for path in relpaths}
+    file_items = [item for item in ignore_prefixes if normalize_relpath(item) in all_paths]
+    folder_items = [item for item in ignore_prefixes if item not in file_items]
+    nbytes = source_work_bytes(source, adb, folder_items)
+    for item in file_items:  # a skipped single file: subtract its exact size
+        nbytes -= source_size(source, normalize_relpath(item), adb)
+    nbytes = max(0, nbytes)
     already_files = 0
     already_bytes = 0
     already_relpaths: set[str] = set()
+    resumable: dict[str, int] = {}
+    stale: dict[str, int] = {}
     if dest is not None:
+        source_sizes = source_file_sizes(source, kept_paths, adb)
+        dest_sizes = scan_dest_files(dest, dest_prefix, adb)
         already_files, already_bytes, already_relpaths = dest_matching_bytes(
-            dest, dest_prefix, kept_paths, adb
+            dest, dest_prefix, kept_paths, adb, source_sizes=source_sizes, dest_sizes=dest_sizes
         )
         already_bytes = min(already_bytes, nbytes)
         already_files = min(already_files, len(kept_paths))
+        resumable, stale = classify_partials(
+            dest_sizes, source_sizes, [path for path in kept_paths if path not in already_relpaths]
+        )
     copy_relpaths = [path for path in kept_paths if path not in already_relpaths]
+    resume_bytes = sum(resumable.values())
     return {
         "files": len(kept_paths),
         "ignored": ignored,
+        "ignored_file_items": file_items,
         "bytes": nbytes,
         "already_files": already_files,
         "already_bytes": already_bytes,
         "copy_files": len(copy_relpaths),
-        "copy_bytes": max(0, nbytes - already_bytes),
+        "copy_bytes": max(0, nbytes - already_bytes - resume_bytes),
+        "resume_files": len(resumable),
+        "resume_bytes": resume_bytes,
+        "stale_partials": stale,
         "relpaths": kept_paths,
         "copy_relpaths": copy_relpaths,
     }
@@ -590,6 +736,8 @@ def _sync_one_file(
     progress=None,
 ) -> FileOutcome:
     dest_relpath = join_relpath(dest_prefix, relpath)
+    if control.paused:
+        return FileOutcome("paused", relpath)
     try:
         captured = capture_record(source, relpath, adb)
         record = record_for(relpath, source_manifest, captured)
@@ -612,7 +760,7 @@ def _sync_one_file(
             progress.update_file(relpath, record.size)
 
         copy_started = time.perf_counter()
-        copy_bytes(
+        resumed = copy_bytes(
             source,
             dest,
             relpath,
@@ -642,9 +790,10 @@ def _sync_one_file(
                 if persist_dest_manifest is not None:
                     persist_dest_manifest(False)
 
-        return FileOutcome("copied", relpath, record.size, elapsed)
+        return FileOutcome("copied", relpath, record.size, elapsed, resumed=resumed or 0)
     except Exception as exc:
-        _cleanup_incomplete_transfer(dest, dest_relpath, adb)
+        if control.paused:  # the transfer was ended on purpose; its half-copied file is kept
+            return FileOutcome("paused", relpath)
         return FileOutcome("failed", relpath, error=str(exc))
 
 
@@ -653,13 +802,14 @@ def _apply_outcome(
     *,
     progress,
     counts: dict,
-    dest: Endpoint,
-    dest_prefix: str,
-    adb: str | None,
     first_error: Callable[[str, str], None],
     logger,
 ) -> None:
     relpath = outcome.relpath
+    if outcome.action == "paused":
+        counts.setdefault("paused_paths", []).append(relpath)
+        progress.clear_active(relpath)
+        return
     if outcome.action == "skipped":
         counts["skipped"] += 1
         counts["skipped_bytes"] += outcome.size
@@ -668,15 +818,21 @@ def _apply_outcome(
     if outcome.action == "failed":
         if outcome.error:
             logger.error("Failed on %s: %s", relpath, outcome.error)
+        if looks_like_connection_loss(outcome.error) and not counts.get("connection_lost"):
+            counts["connection_lost"] = True
+            ui_error(
+                "Lost the connection to the phone. Check the cable and that USB debugging is allowed, "
+                "then run the same copy again. Files that finished are kept and skipped, "
+                "and half-copied files continue where they stopped."
+            )
         first_error(relpath, outcome.error or "copy failed")
         counts["failed"] += 1
         counts["failed_bytes"] += outcome.size
-        _cleanup_incomplete_transfer(dest, join_relpath(dest_prefix, relpath), adb)
         progress.record_fail(outcome.size, relpath=relpath)
         return
     counts["copied"] += 1
     counts["copied_bytes"] += outcome.size
-    progress.record_copy(relpath, outcome.size, outcome.elapsed)
+    progress.record_copy(relpath, outcome.size, outcome.elapsed, transferred=outcome.size - outcome.resumed)
 
 
 def _benchmark_parallel_batch(
@@ -772,7 +928,7 @@ def _run_parallel_sync(
         if limiter is not None:
             limiter.acquire()
         try:
-            return _sync_one_file(
+            outcome = _sync_one_file(
                 relpath,
                 source=source,
                 dest=dest,
@@ -787,6 +943,9 @@ def _run_parallel_sync(
                 stop=stop,
                 progress=progress,
             )
+            if outcome.action == "failed" and looks_like_connection_loss(outcome.error):
+                stop.set()  # the phone is gone: don't start more files that can only fail
+            return outcome
         except Exception as exc:
             logger.exception("Failed to copy %s", relpath)
             return FileOutcome("failed", relpath, error=str(exc))
@@ -821,9 +980,6 @@ def _run_parallel_sync(
                     outcome,
                     progress=progress,
                     counts=counts,
-                    dest=dest,
-                    dest_prefix=dest_prefix,
-                    adb=adb,
                     first_error=first_error,
                     logger=logger,
                 )
@@ -839,6 +995,43 @@ def _run_parallel_sync(
             # first so a huge in-flight file does not delay the stop.
             terminate_active_transfers()
             raise
+
+
+PHONE_POLL_SECONDS = 2.0
+
+
+def _wait_for_phones(
+    source: Endpoint, dest: Endpoint, adb: str | None, online=online_serials, sleep=time.sleep
+) -> None:
+    """Block until every phone this copy uses is connected again (Ctrl+C gives up)."""
+    needed = {endpoint.device for endpoint in (source, dest) if endpoint.kind == "mtp" and endpoint.device}
+    if not needed or not adb:
+        return
+    announced = False
+    while True:
+        if needed <= online(adb):
+            if announced:
+                ui_info("Phone is back. Continuing…")
+            return
+        if not announced:
+            ui_hint("Waiting for the phone. Plug it in and unlock it (Ctrl+C to stop).")
+            announced = True
+        sleep(PHONE_POLL_SECONDS)
+
+
+def _wait_to_resume(source: Endpoint, dest: Endpoint, adb: str | None, progress, remaining: int) -> bool:
+    """Paused: wait for the resume key, then for the phone. False if there is nothing to resume."""
+    progress.set_paused(True)
+    ui_warn(
+        f"Paused with {remaining:,} file{'s' if remaining != 1 else ''} left. "
+        "You can unplug the phone now. Press p to resume, or Ctrl+C to stop."
+    )
+    control.wait_for_resume()
+    _wait_for_phones(source, dest, adb)
+    control.finish_resume()
+    progress.set_paused(False)
+    ui_info("Resuming.")
+    return True
 
 
 def sync_directories(
@@ -922,125 +1115,144 @@ def sync_directories(
     bytes_to_copy = planned.get("copy_bytes")
     if bytes_to_copy is None:
         bytes_to_copy = total_bytes
+    resume_bytes = int(planned.get("resume_bytes") or 0)
     started = time.perf_counter()
 
-    with sync_progress(relpaths, total_bytes=total_bytes, copy_bytes=int(bytes_to_copy or 0)) as progress:
-        try:
-            if use_parallel:
-                dynamic = auto_tune
-                run_relpaths = relpaths
-                if auto_tune and should_probe(len(relpaths), int(bytes_to_copy or 0)):
-                    ui_hint("Tuning parallel workers…")
-                    probed: set[str] = set()
+    first_round = True
 
-                    def _on_probe_outcome(outcome: FileOutcome) -> None:
-                        # The probe copies real files. Count each one as it finishes
-                        # and leave it out of the main run so it is not sent twice.
-                        # Failed files are retried by the main run.
-                        if outcome.action in ("copied", "skipped"):
-                            _apply_outcome(
-                                outcome,
-                                progress=progress,
-                                counts=counts,
-                                dest=dest,
-                                dest_prefix=dest_prefix,
-                                adb=adb,
-                                first_error=_first_error,
-                                logger=logger,
-                            )
-                            probed.add(outcome.relpath)
-                        else:
-                            progress.clear_active(outcome.relpath)
+    def _run_round(pending: list[str], progress) -> None:
+        """Copy ``pending`` in order. A pause ends the round; unfinished files go to counts["paused_paths"]."""
+        nonlocal jobs, first_round
+        if dest.kind == "local":
+            _ensure_local_dest_dirs(dest, dest_prefix, pending)
+        if use_parallel:
+            dynamic = auto_tune
+            run_relpaths = pending
+            if first_round and auto_tune and should_probe(len(pending), int(bytes_to_copy or 0)):
+                ui_hint("Tuning parallel workers…")
+                probed: set[str] = set()
 
-                    def _probe_benchmark(batch: list[str], probe_jobs: int) -> tuple[int, float, int]:
-                        return _benchmark_parallel_batch(
-                            batch,
-                            probe_jobs,
-                            source=source,
-                            dest=dest,
-                            adb=adb,
-                            dest_prefix=dest_prefix,
-                            source_manifest=source_manifest,
-                            skip_dest_size_check=skip_dest_size_check,
-                            manifest_writer=manifest_writer,
-                            logger=logger,
+                def _on_probe_outcome(outcome: FileOutcome) -> None:
+                    # The probe copies real files. Count each one as it finishes
+                    # and leave it out of the main run so it is not sent twice.
+                    # Failed files are retried by the main run.
+                    if outcome.action in ("copied", "skipped"):
+                        _apply_outcome(
+                            outcome,
                             progress=progress,
-                            on_outcome=_on_probe_outcome,
+                            counts=counts,
+                            first_error=_first_error,
+                            logger=logger,
                         )
+                        probed.add(outcome.relpath)
+                    else:
+                        progress.clear_active(outcome.relpath)
 
-                    jobs = probe_optimal_jobs(relpaths, _probe_benchmark)
-                    run_relpaths = [relpath for relpath in relpaths if relpath not in probed]
-                    ui_hint(f"Using {jobs} parallel workers (auto).")
-                elif auto_tune:
-                    ui_hint(f"Using {jobs} parallel workers (big files, no tuning needed).")
-                elif jobs > 1:
-                    ui_hint(f"Copying with {jobs} parallel workers (FILESYNC_JOBS).")
+                def _probe_benchmark(batch: list[str], probe_jobs: int) -> tuple[int, float, int]:
+                    return _benchmark_parallel_batch(
+                        batch,
+                        probe_jobs,
+                        source=source,
+                        dest=dest,
+                        adb=adb,
+                        dest_prefix=dest_prefix,
+                        source_manifest=source_manifest,
+                        skip_dest_size_check=skip_dest_size_check,
+                        manifest_writer=manifest_writer,
+                        logger=logger,
+                        progress=progress,
+                        on_outcome=_on_probe_outcome,
+                    )
 
-                _run_parallel_sync(
-                    run_relpaths,
+                jobs = probe_optimal_jobs(pending, _probe_benchmark)
+                run_relpaths = [relpath for relpath in pending if relpath not in probed]
+                ui_hint(f"Using {jobs} parallel workers (auto).")
+            elif first_round and auto_tune:
+                # Big files gain little from running side by side, and one at a time
+                # keeps the order and makes pause/resume simple.
+                jobs, dynamic = 1, False
+                ui_hint("Copying one file at a time, in order (big files). Set FILESYNC_JOBS to change.")
+            elif first_round and jobs > 1:
+                ui_hint(f"Copying with {jobs} parallel workers (FILESYNC_JOBS).")
+            first_round = False
+
+            _run_parallel_sync(
+                run_relpaths,
+                source=source,
+                dest=dest,
+                adb=adb,
+                dest_prefix=dest_prefix,
+                source_manifest=source_manifest,
+                skip_dest_size_check=skip_dest_size_check,
+                jobs=jobs,
+                manifest_writer=manifest_writer,
+                progress=progress,
+                counts=counts,
+                first_error=_first_error,
+                logger=logger,
+                dynamic=dynamic,
+            )
+            return
+        first_round = False
+        for index, relpath in enumerate(pending):
+            if control.paused:
+                counts["paused_paths"].extend(pending[index:])
+                return
+            try:
+                outcome = _sync_one_file(
+                    relpath,
                     source=source,
                     dest=dest,
                     adb=adb,
                     dest_prefix=dest_prefix,
                     source_manifest=source_manifest,
                     skip_dest_size_check=skip_dest_size_check,
-                    jobs=jobs,
+                    ensure_dirs=dest.kind != "local",
                     manifest_writer=manifest_writer,
+                    dest_manifest=dest_manifest,
+                    persist_dest_manifest=None,
                     progress=progress,
-                    counts=counts,
-                    first_error=_first_error,
-                    logger=logger,
-                    dynamic=dynamic,
                 )
-            else:
-                if dest.kind == "local":
-                    _ensure_local_dest_dirs(dest, dest_prefix, relpaths)
-                for relpath in progress:
-                    try:
-                        outcome = _sync_one_file(
-                            relpath,
-                            source=source,
-                            dest=dest,
-                            adb=adb,
-                            dest_prefix=dest_prefix,
-                            source_manifest=source_manifest,
-                            skip_dest_size_check=skip_dest_size_check,
-                            ensure_dirs=False if dest.kind == "local" else True,
-                            manifest_writer=manifest_writer,
-                            dest_manifest=dest_manifest,
-                            persist_dest_manifest=None,
-                            progress=progress,
-                        )
-                    except KeyboardInterrupt:
-                        _cleanup_incomplete_transfer(dest, join_relpath(dest_prefix, relpath), adb)
-                        raise
-                    except Exception as exc:
-                        logger.exception("Failed to copy %s", relpath)
-                        _first_error(relpath, str(exc))
-                        counts["failed"] += 1
-                        progress.record_fail(0, relpath=relpath)
-                        continue
+            except Exception as exc:
+                logger.exception("Failed to copy %s", relpath)
+                _first_error(relpath, str(exc))
+                counts["failed"] += 1
+                progress.record_fail(0, relpath=relpath)
+                continue
+            _apply_outcome(outcome, progress=progress, counts=counts, first_error=_first_error, logger=logger)
+            if counts.get("connection_lost"):
+                return
 
-                    _apply_outcome(
-                        outcome,
-                        progress=progress,
-                        counts=counts,
-                        dest=dest,
-                        dest_prefix=dest_prefix,
-                        adb=adb,
-                        first_error=_first_error,
-                        logger=logger,
-                    )
+    control.reset()
+    ui_hint("Files are copied in order. Press p to pause, Ctrl+C to stop.")
+    with sync_progress(
+        relpaths,
+        total_bytes=total_bytes,
+        copy_bytes=int(bytes_to_copy or 0) + resume_bytes,
+        resumed_bytes=resume_bytes,
+    ) as progress, KeyListener():
+        try:
+            pending = list(relpaths)
+            while pending:
+                counts["paused_paths"] = []
+                _run_round(pending, progress)
+                paused_paths = counts["paused_paths"]
+                if not (control.paused and paused_paths):
+                    break
+                if not _wait_to_resume(source, dest, adb, progress, len(paused_paths)):
+                    break
+                pending = paused_paths
         except KeyboardInterrupt:
             counts["stopped"] = True
-            ui_warn("Stopped.")
+            ui_warn("Stopped. Half-copied files are kept, so the copy can continue later.")
         except Exception as exc:
             counts["error"] = str(exc)
             logger.exception("Error during sync")
             ui_error(f"Error during sync: {exc}")
         finally:
-            cleanup_stale_partials(dest, dest_prefix, adb)
+            control.reset()
             manifest_writer.flush(force=True)
 
+    counts.pop("paused_paths", None)
     counts["elapsed_seconds"] = time.perf_counter() - started
     return counts

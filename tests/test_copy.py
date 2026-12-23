@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -805,7 +806,6 @@ def test_tuning_probe_files_are_not_copied_twice(tmp_path, monkeypatch):
         copy_mod, "copy_bytes", lambda source, dest, relpath, adb, dest_relpath=None, **kw: calls.update([relpath])
     )
     monkeypatch.setattr(copy_mod, "apply_times", lambda *a, **k: None)
-    monkeypatch.setattr(copy_mod, "cleanup_stale_partials", lambda *a, **k: None)
     monkeypatch.setattr(copy_mod, "ensure_remote_parent", lambda *a, **k: None)
 
     names = [f"f{i:02d}.bin" for i in range(40)]
@@ -836,7 +836,6 @@ def _stub_mtp_copy(monkeypatch, copy_mod):
         copy_mod, "copy_bytes", lambda source, dest, relpath, adb, dest_relpath=None, **kw: calls.update([relpath])
     )
     monkeypatch.setattr(copy_mod, "apply_times", lambda *a, **k: None)
-    monkeypatch.setattr(copy_mod, "cleanup_stale_partials", lambda *a, **k: None)
     monkeypatch.setattr(copy_mod, "ensure_remote_parent", lambda *a, **k: None)
     return calls
 
@@ -888,3 +887,56 @@ def test_big_files_skip_the_tuning_probe(tmp_path, monkeypatch):
     )
     assert set(calls) == set(names) and max(calls.values()) == 1
     assert result["failed"] == 0
+
+
+def test_already_on_destination_needs_same_size_and_ignores_partials(tmp_path):
+    from filesync.copy import Endpoint, dest_matching_bytes
+
+    dest_root = tmp_path / "dest" / "Binge"
+    (dest_root / "A").mkdir(parents=True)
+    (dest_root / "A" / "done.mkv").write_bytes(b"x" * 100)
+    (dest_root / "A" / "short.mkv").write_bytes(b"x" * 40)  # interrupted: smaller than source
+    (dest_root / "A" / "half.mkv.filesync.partial").write_bytes(b"x" * 10)
+    dest = Endpoint("local", str(tmp_path / "dest"))
+    sizes = {"A/done.mkv": 100, "A/short.mkv": 100, "A/half.mkv": 100}
+    files, nbytes, found = dest_matching_bytes(dest, "Binge", set(sizes), None, source_sizes=sizes)
+    assert (files, nbytes, found) == (1, 100, {"A/done.mkv"})
+
+
+def test_already_on_phone_is_matched_per_file_by_size(monkeypatch):
+    import filesync.copy as copy_mod
+
+    monkeypatch.setattr(
+        copy_mod, "list_remote_file_sizes", lambda adb, serial, root: {"a.mkv": 50, "b.mkv": 10, "other": 1}
+    )
+    dest = copy_mod.Endpoint("mtp", "/sdcard/Movies/", "S")
+    files, nbytes, found = copy_mod.dest_matching_bytes(
+        dest, "Binge", {"a.mkv", "b.mkv"}, "adb", source_sizes={"a.mkv": 50, "b.mkv": 99}
+    )
+    assert (files, nbytes, found) == (1, 50, {"a.mkv"})
+
+
+def test_lost_phone_connection_stops_the_copy_and_says_why(tmp_path, monkeypatch, capsys):
+    import filesync.copy as copy_mod
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("a", "b", "c", "d"):
+        (src / f"{name}.bin").write_bytes(b"x" * 10)
+    calls = []
+
+    def fake_sync_one_file(relpath, **_kw):
+        calls.append(relpath)
+        return copy_mod.FileOutcome("failed", relpath, error="adb push failed: adb.exe: device offline")
+
+    monkeypatch.setattr(copy_mod, "_sync_one_file", fake_sync_one_file)
+    result = copy_mod.sync_directories(
+        copy_mod.Endpoint("local", str(src)),
+        copy_mod.Endpoint("mtp", "/sdcard/Movies/", "SER"),
+        "adb",
+        None,
+        copy_jobs=1,
+    )
+    assert len(calls) == 1  # the other files were not attempted
+    assert result["failed"] >= 1
+    assert "Lost the connection to the phone" in capsys.readouterr().out

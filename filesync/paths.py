@@ -1,4 +1,5 @@
 import posixpath
+import re
 
 
 def normalize_relpath(path: str, root: str | None = None) -> str:
@@ -77,3 +78,18 @@ def parent_mtp_path(current: str, root: str = "/sdcard/") -> str:
     if parent == "/":
         return "/"
     return parent + "/"
+
+
+_DIGITS = re.compile(r"(\d+)")
+
+
+def natural_key(relpath: str) -> list:
+    """Sort key for first-to-last order: folders in turn, and numbers by value.
+
+    "E2" sorts before "E10", and case is ignored. Folder by folder, so a whole
+    season finishes before the next one starts.
+    """
+    key: list = []
+    for part in normalize_relpath(relpath).split("/"):
+        key.append([int(chunk) if chunk.isdigit() else chunk.lower() for chunk in _DIGITS.split(part)])
+    return key
