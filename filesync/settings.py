@@ -96,10 +96,10 @@ def load_local_settings(path: str | None = None, target: dict | None = None) -> 
     else:
         applied = []
     # empty means "next to FileSync.py"; relative paths are relative to FileSync.py
-    target["STATE_FILE"] = os.path.join(
-        PROJECT_DIR, os.path.expanduser(target["STATE_FILE"] or target["STATE_FILENAME"])
+    target["STATE_FILE"] = os.path.normpath(
+        os.path.join(PROJECT_DIR, os.path.expanduser(target["STATE_FILE"] or target["STATE_FILENAME"]))
     )
-    target["LOG_DIR"] = os.path.join(PROJECT_DIR, os.path.expanduser(target["LOG_DIR"] or "logs"))
+    target["LOG_DIR"] = os.path.normpath(os.path.join(PROJECT_DIR, os.path.expanduser(target["LOG_DIR"] or "logs")))
     return applied
 
 

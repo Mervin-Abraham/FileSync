@@ -212,6 +212,8 @@ else:
 
 @pytest.fixture
 def fake_adb(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("the fake adb is a POSIX script; the transfer code is the same on Windows")
     path = tmp_path / "fake_adb"
     path.write_text(FAKE_ADB.format(python=sys.executable))
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
