@@ -7,6 +7,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 
+from filesync import settings
 from filesync.paths import normalize_relpath
 
 MANIFEST_NAME = ".filesync-manifest.json"
@@ -87,7 +88,7 @@ def save_manifest(directory: str, manifest: Manifest) -> None:
         raise
 
 
-def _replace_with_retry(src: str, dst: str, attempts: int = 8) -> None:
+def _replace_with_retry(src: str, dst: str, attempts: int = settings.FILE_REPLACE_ATTEMPTS) -> None:
     """Windows often locks .json files (Defender, indexing). Retry replace."""
     delay = 0.05
     last_error: OSError | None = None

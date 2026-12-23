@@ -1,8 +1,8 @@
 """Remember the last folders you used, so pickers open where you left off.
 
-Stored as JSON in ``.filesync-state.json`` next to FileSync.py (override the
-location with ``FILESYNC_STATE_FILE``). It is only a convenience: a missing or
-unreadable file is ignored, and write errors never stop a copy.
+Stored as JSON in the file named by the ``STATE_FILE`` setting (by default
+``.filesync-state.json`` next to FileSync.py). It is only a convenience: a missing
+or unreadable file is ignored, and write errors never stop a copy.
 """
 
 from __future__ import annotations
@@ -10,14 +10,14 @@ from __future__ import annotations
 import json
 import os
 
-STATE_FILENAME = ".filesync-state.json"
-PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from filesync import settings
+
 
 # keys: pc_source, pc_destination, phone_source, phone_destination
 
 
 def state_path() -> str:
-    return os.environ.get("FILESYNC_STATE_FILE") or os.path.join(PROJECT_DIR, STATE_FILENAME)
+    return settings.STATE_FILE
 
 
 def load_state(path: str | None = None) -> dict[str, str]:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
-import shlex
 import shutil
 import tempfile
 import threading
@@ -14,7 +13,6 @@ from typing import Callable
 
 from filesync.adb import (
     AdbTransferError,
-    build_shell_command,
     pull_from_offset,
     push_from_offset,
     truncate_remote,
@@ -30,7 +28,6 @@ from filesync.adb import (
     rename_remote,
     remote_size,
     remote_tree_bytes,
-    run_shell,
     terminate_active_transfers,
 )
 from filesync.manifest import (
@@ -44,9 +41,10 @@ from filesync.manifest import (
     save_manifest,
     upsert_file,
 )
+from filesync import settings
 from filesync.control import KeyListener, control
 from filesync.paths import folder_basename, is_ignored, join_relpath, natural_key, normalize_relpath
-from filesync.sizes import parse_stat_paths, local_tree_size
+from filesync.sizes import local_tree_size
 from filesync.times import (
     FileTimes,
     read_android_times,
@@ -55,9 +53,7 @@ from filesync.times import (
     write_local_times,
 )
 from filesync.tuner import (
-    ADJUST_EVERY,
     AdaptiveLimiter,
-    MIN_COPY_JOBS,
     copy_jobs_mode,
     probe_optimal_jobs,
     should_probe,
@@ -135,47 +131,16 @@ def capture_record(source: Endpoint, relpath: str, adb: str | None) -> FileRecor
     return FileRecord(size=size, mtime=times.mtime, atime=times.atime, birth=times.birth)
 
 
-PHONE_BACKUP_ROOT_DIRS = frozenset(
-    {
-        "DCIM",
-        "Pictures",
-        "Download",
-        "Downloads",
-        "Documents",
-        "Movies",
-        "Music",
-        "Recordings",
-        "Notifications",
-        "Ringtones",
-        "Alarms",
-        "Podcasts",
-        "Audiobooks",
-    }
-)
-
-
-def looks_like_phone_backup_root(path: str) -> bool:
-    """True when this PC folder looks like hop-1 output (DCIM, Pictures, …)."""
-    try:
-        names = os.listdir(path)
-    except OSError:
-        return False
-    for name in names:
-        if name not in PHONE_BACKUP_ROOT_DIRS:
-            continue
-        if os.path.isdir(os.path.join(path, name)):
-            return True
-    return False
-
-
 def dest_prefix_for(source: Endpoint) -> str:
-    """Folder name to nest under dest, or empty when wrapping would break hop 2 / phone root."""
-    if source.kind == "local" and (
-        load_manifest(source.path) is not None or looks_like_phone_backup_root(source.path)
-    ):
+    """Folder name to nest under dest, whatever the folder holds.
+
+    Empty only for a folder FileSync itself made from a phone (it has a manifest, so copying it
+    back must restore the phone's own layout) and for the phone's root.
+    """
+    if source.kind == "local" and load_manifest(source.path) is not None:
         return ""
     name = folder_basename(source.path)
-    if source.kind == "mtp" and name in ("", "sdcard"):
+    if source.kind == "mtp" and name in ("", folder_basename(settings.PHONE_ROOT)):
         return ""
     return name
 
@@ -213,9 +178,6 @@ def _verify_remote_size(adb: str, serial: str, remote: str, expected_size: int |
         raise OSError(f"size mismatch after copy: expected {expected_size}, got {actual}")
 
 
-RESUME_ALIGN = 1024 * 1024
-
-
 def _resume_offset(partial_size: int | None, expected_size: int | None) -> int:
     """Where to continue a half-copied file, or 0 to start over.
 
@@ -226,7 +188,7 @@ def _resume_offset(partial_size: int | None, expected_size: int | None) -> int:
         return 0
     if partial_size == expected_size:
         return expected_size
-    return ((partial_size - 1) // RESUME_ALIGN) * RESUME_ALIGN
+    return ((partial_size - 1) // settings.RESUME_ALIGN_BYTES) * settings.RESUME_ALIGN_BYTES
 
 
 def _keeps_partial(exc: BaseException) -> bool:
@@ -241,18 +203,6 @@ def _keeps_partial(exc: BaseException) -> bool:
 def _abort_if_stopped(stop: threading.Event | None) -> None:
     if stop is not None and stop.is_set():
         raise KeyboardInterrupt()
-
-
-def _cleanup_incomplete_transfer(dest: Endpoint, dest_relpath: str, adb: str | None) -> None:
-    if dest.kind == "local":
-        _remove_if_exists(_partial_path(_local_path(dest, dest_relpath)))
-        return
-    remote = _partial_path(_remote_path(dest.path, dest_relpath))
-    if adb and dest.device:
-        remove_remote(adb, dest.device, remote)
-
-
-PROGRESS_POLL_SECONDS = 1.0
 
 
 class _SizeWatcher:
@@ -282,7 +232,7 @@ class _SizeWatcher:
         return False
 
     def _run(self) -> None:
-        while not self._done.wait(PROGRESS_POLL_SECONDS):
+        while not self._done.wait(settings.PROGRESS_POLL_SECONDS):
             try:
                 size = self._get_size()
             except Exception:
@@ -423,31 +373,6 @@ def apply_times(dest: Endpoint, relpath: str, record: FileRecord, adb: str | Non
         write_android_times(adb, dest.device, remote, times)
 
 
-def _same_endpoint(source: Endpoint, dest: Endpoint) -> bool:
-    if source.kind == "local" and dest.kind == "local":
-        return os.path.abspath(source.path) == os.path.abspath(dest.path)
-    if source.kind == "mtp" and dest.kind == "mtp":
-        return source.device == dest.device and normalize_relpath(source.path) == normalize_relpath(dest.path)
-    return False
-
-
-MTP_MANIFEST_DIR = "logs"
-DEFAULT_COPY_JOBS = 4
-MAX_COPY_JOBS = 8
-
-
-def resolve_copy_jobs(env: dict | None = None) -> int:
-    """Fixed worker count, or default when auto-tuning is enabled."""
-    fixed, _auto = copy_jobs_mode(env)
-    return fixed if fixed is not None else DEFAULT_COPY_JOBS
-
-
-def parallel_copy_supported(source: Endpoint, dest: Endpoint) -> bool:
-    return (source.kind == "mtp" and dest.kind == "local") or (
-        source.kind == "local" and dest.kind == "mtp"
-    )
-
-
 @dataclass
 class FileOutcome:
     action: str
@@ -467,7 +392,7 @@ class ManifestWriter:
         dest_manifest: Manifest,
         mtp_manifest_dir: str,
         logger,
-        persist_every: int = 25,
+        persist_every: int = settings.MANIFEST_SAVE_EVERY,
     ):
         self.dest = dest
         self.dest_manifest = dest_manifest
@@ -719,6 +644,30 @@ def source_job_stats(
     }
 
 
+def _record_on_dest(
+    dest: Endpoint,
+    dest_relpath: str,
+    record: FileRecord,
+    adb: str | None,
+    manifest_writer: ManifestWriter | None,
+    dest_manifest: Manifest,
+    persist_dest_manifest: Callable[[bool], None] | None,
+) -> None:
+    """Restore the original dates on a destination file and note it in the manifest."""
+    if not record.times_known:
+        return
+    try:
+        apply_times(dest, dest_relpath, record, adb)
+    except Exception as exc:  # the data is already copied; a missing date must not fail the file
+        logging.getLogger("main").warning("Could not restore the original dates on %s: %s", dest_relpath, exc)
+    if manifest_writer is not None:
+        manifest_writer.upsert(dest_relpath, record)
+    else:
+        upsert_file(dest_manifest, dest_relpath, record)
+        if persist_dest_manifest is not None:
+            persist_dest_manifest(False)
+
+
 def _sync_one_file(
     relpath: str,
     *,
@@ -743,17 +692,7 @@ def _sync_one_file(
         record = record_for(relpath, source_manifest, captured)
 
         if not skip_dest_size_check and same_size(dest_size(dest, dest_relpath, adb), record.size):
-            if record.times_known:
-                try:
-                    apply_times(dest, dest_relpath, record, adb)
-                except Exception:
-                    pass
-                if manifest_writer is not None:
-                    manifest_writer.upsert(dest_relpath, record)
-                else:
-                    upsert_file(dest_manifest, dest_relpath, record)
-                    if persist_dest_manifest is not None:
-                        persist_dest_manifest(False)
+            _record_on_dest(dest, dest_relpath, record, adb, manifest_writer, dest_manifest, persist_dest_manifest)
             return FileOutcome("skipped", relpath, record.size)
 
         if progress is not None:
@@ -778,17 +717,7 @@ def _sync_one_file(
             if os.path.isfile(dest_file):
                 record = replace(record, size=os.path.getsize(dest_file))
 
-        if record.times_known:
-            try:
-                apply_times(dest, dest_relpath, record, adb)
-            except Exception:
-                pass
-            if manifest_writer is not None:
-                manifest_writer.upsert(dest_relpath, record)
-            else:
-                upsert_file(dest_manifest, dest_relpath, record)
-                if persist_dest_manifest is not None:
-                    persist_dest_manifest(False)
+        _record_on_dest(dest, dest_relpath, record, adb, manifest_writer, dest_manifest, persist_dest_manifest)
 
         return FileOutcome("copied", relpath, record.size, elapsed, resumed=resumed or 0)
     except Exception as exc:
@@ -813,7 +742,7 @@ def _apply_outcome(
     if outcome.action == "skipped":
         counts["skipped"] += 1
         counts["skipped_bytes"] += outcome.size
-        progress.record_skip(outcome.size, relpath=relpath)
+        progress.record_skip(relpath=relpath)
         return
     if outcome.action == "failed":
         if outcome.error:
@@ -828,7 +757,7 @@ def _apply_outcome(
         first_error(relpath, outcome.error or "copy failed")
         counts["failed"] += 1
         counts["failed_bytes"] += outcome.size
-        progress.record_fail(outcome.size, relpath=relpath)
+        progress.record_fail(relpath=relpath)
         return
     counts["copied"] += 1
     counts["copied_bytes"] += outcome.size
@@ -846,7 +775,6 @@ def _benchmark_parallel_batch(
     source_manifest: Manifest | None,
     skip_dest_size_check: bool,
     manifest_writer: ManifestWriter,
-    logger,
     progress=None,
     on_outcome: Callable[[FileOutcome], None] | None = None,
 ) -> tuple[int, float, int]:
@@ -915,8 +843,8 @@ def _run_parallel_sync(
 ) -> None:
     _ensure_local_dest_dirs(dest, dest_prefix, relpaths)
     stop = threading.Event()
-    limiter = AdaptiveLimiter(jobs, minimum=MIN_COPY_JOBS, maximum=MAX_COPY_JOBS) if dynamic else None
-    pool_workers = MAX_COPY_JOBS if dynamic else jobs
+    limiter = AdaptiveLimiter(jobs, minimum=settings.MIN_COPY_JOBS, maximum=settings.MAX_COPY_JOBS) if dynamic else None
+    pool_workers = settings.MAX_COPY_JOBS if dynamic else jobs
     tune_completed = 0
     tune_bytes = 0
     tune_started = time.perf_counter()
@@ -955,16 +883,16 @@ def _run_parallel_sync(
 
     def maybe_tune() -> None:
         nonlocal tune_completed, tune_bytes, tune_started, prev_bps
-        if not dynamic or limiter is None or tune_completed < ADJUST_EVERY:
+        if not dynamic or limiter is None or tune_completed < settings.ADJUST_EVERY:
             return
         elapsed = time.perf_counter() - tune_started
         if elapsed <= 0:
             return
         bps = tune_bytes / elapsed
         if prev_bps is not None:
-            if bps > prev_bps * 1.08 and limiter.limit < MAX_COPY_JOBS:
+            if bps > prev_bps * settings.IMPROVE_RATIO and limiter.limit < settings.MAX_COPY_JOBS:
                 limiter.set_limit(limiter.limit + 1)
-            elif bps < prev_bps * 0.92 and limiter.limit > MIN_COPY_JOBS:
+            elif bps < prev_bps * settings.DEGRADE_RATIO and limiter.limit > settings.MIN_COPY_JOBS:
                 limiter.set_limit(limiter.limit - 1)
         prev_bps = bps
         tune_completed = 0
@@ -997,9 +925,6 @@ def _run_parallel_sync(
             raise
 
 
-PHONE_POLL_SECONDS = 2.0
-
-
 def _wait_for_phones(
     source: Endpoint, dest: Endpoint, adb: str | None, online=online_serials, sleep=time.sleep
 ) -> None:
@@ -1016,7 +941,7 @@ def _wait_for_phones(
         if not announced:
             ui_hint("Waiting for the phone. Plug it in and unlock it (Ctrl+C to stop).")
             announced = True
-        sleep(PHONE_POLL_SECONDS)
+        sleep(settings.PHONE_POLL_SECONDS)
 
 
 def _wait_to_resume(source: Endpoint, dest: Endpoint, adb: str | None, progress, remaining: int) -> bool:
@@ -1039,7 +964,7 @@ def sync_directories(
     dest: Endpoint,
     adb: str | None,
     logger,
-    mtp_manifest_dir: str = MTP_MANIFEST_DIR,
+    mtp_manifest_dir: str = settings.LOG_DIR,
     dest_prefix: str = "",
     ignore_prefixes: list[str] | tuple[str, ...] = (),
     planned: dict | None = None,
@@ -1048,7 +973,11 @@ def sync_directories(
     if logger is None:
         logger = logging.getLogger("filesync")
 
-    if _same_endpoint(source, dest):
+    if source.kind == dest.kind and (
+        os.path.abspath(source.path) == os.path.abspath(dest.path)
+        if source.kind == "local"
+        else source.device == dest.device and normalize_relpath(source.path) == normalize_relpath(dest.path)
+    ):
         raise ValueError("Source and destination are the same")
 
     planned = planned or {}
@@ -1084,13 +1013,13 @@ def sync_directories(
         dest_manifest = empty_manifest({"kind": source.kind, "path": source.path, "device": source.device})
 
     if copy_jobs is not None:
-        jobs = max(1, min(int(copy_jobs), MAX_COPY_JOBS))
+        jobs = max(1, min(int(copy_jobs), settings.MAX_COPY_JOBS))
         auto_tune = False
     else:
         fixed_jobs, auto_tune = copy_jobs_mode()
-        jobs = fixed_jobs if fixed_jobs is not None else DEFAULT_COPY_JOBS
+        jobs = fixed_jobs if fixed_jobs is not None else settings.DEFAULT_COPY_JOBS
 
-    use_parallel = parallel_copy_supported(source, dest) and len(relpaths) > 1 and (auto_tune or jobs > 1)
+    use_parallel = source.kind != dest.kind and len(relpaths) > 1  # phone <-> PC only and (auto_tune or jobs > 1)
     skip_dest_size_check = planned.get("copy_relpaths") is not None
     manifest_writer = ManifestWriter(dest, dest_manifest, mtp_manifest_dir, logger)
 
@@ -1159,7 +1088,6 @@ def sync_directories(
                         source_manifest=source_manifest,
                         skip_dest_size_check=skip_dest_size_check,
                         manifest_writer=manifest_writer,
-                        logger=logger,
                         progress=progress,
                         on_outcome=_on_probe_outcome,
                     )
@@ -1171,9 +1099,9 @@ def sync_directories(
                 # Big files gain little from running side by side, and one at a time
                 # keeps the order and makes pause/resume simple.
                 jobs, dynamic = 1, False
-                ui_hint("Copying one file at a time, in order (big files). Set FILESYNC_JOBS to change.")
+                ui_hint("Copying one file at a time, in order (big files). Set COPY_JOBS in localsettings.py to change.")
             elif first_round and jobs > 1:
-                ui_hint(f"Copying with {jobs} parallel workers (FILESYNC_JOBS).")
+                ui_hint(f"Copying with {jobs} parallel workers (COPY_JOBS).")
             first_round = False
 
             _run_parallel_sync(
@@ -1217,7 +1145,7 @@ def sync_directories(
                 logger.exception("Failed to copy %s", relpath)
                 _first_error(relpath, str(exc))
                 counts["failed"] += 1
-                progress.record_fail(0, relpath=relpath)
+                progress.record_fail(relpath=relpath)
                 continue
             _apply_outcome(outcome, progress=progress, counts=counts, first_error=_first_error, logger=logger)
             if counts.get("connection_lost"):

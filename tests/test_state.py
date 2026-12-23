@@ -106,11 +106,9 @@ def test_select_local_directory_passes_initialdir_to_tk(monkeypatch, tmp_path):
         def destroy(self):
             pass
 
-    fake = types.ModuleType("tkinter")
-    fake.Tk = FakeTk
-    fake.filedialog = types.SimpleNamespace(
-        askdirectory=lambda **kw: seen.update(kw) or str(tmp_path)
+    monkeypatch.setattr(FileSync, "Tk", FakeTk)
+    monkeypatch.setattr(
+        FileSync, "filedialog", types.SimpleNamespace(askdirectory=lambda **kw: seen.update(kw) or str(tmp_path))
     )
-    monkeypatch.setitem(sys.modules, "tkinter", fake)
     assert FileSync.select_local_directory("Pick", initialdir=str(tmp_path)) == str(tmp_path)
     assert seen["initialdir"] == str(tmp_path) and seen["title"] == "Pick"

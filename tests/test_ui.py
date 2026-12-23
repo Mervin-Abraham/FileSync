@@ -40,7 +40,7 @@ def test_transfer_dashboard_remaining_and_last_five():
     dash = ui.TransferDashboard(paths, total_bytes=7000, copy_bytes=6000)
     with dash:
         dash.record_copy("f0.bin", 1000, 0.1)
-        dash.record_skip(1000)
+        dash.record_skip()
         for index in range(2, 7):
             dash.record_copy(f"f{index}.bin", 1000, 0.1)
     assert dash.remaining_bytes == 0
@@ -91,11 +91,10 @@ def test_transfer_dashboard_files_remaining_after_partial_run():
 def test_transfer_dashboard_skip_does_not_change_copy_remaining():
     dash = ui.TransferDashboard(["a.bin", "b.bin"], total_bytes=2000, copy_bytes=1000)
     with dash:
-        dash.record_skip(1000)
+        dash.record_skip()
         assert dash.remaining_bytes == 1000
         dash.record_copy("b.bin", 1000, 0.5)
         assert dash.remaining_bytes == 0
-    assert dash._window.overall_bytes_per_second() == 2000.0
 
 
 def test_transfer_dashboard_counts_inflight_bytes_for_single_large_file():
@@ -130,14 +129,14 @@ def test_transfer_dashboard_clear_active_does_not_count_file_done():
     assert dash.done_files == 0
 
 
-def test_file_listing_sorts_largest_first_and_caps(capsys):
+def test_file_list_sorts_largest_first_and_caps(capsys):
     files = [(f"f{i:02d}.bin", i * 1000) for i in range(1, 21)]
-    ui.file_listing(files, limit=3)
+    ui.folder_listing("/x/", [], 20, files=files)
     out = capsys.readouterr().out
     assert "20 files here" in out
     assert out.index("f20.bin") < out.index("f19.bin") < out.index("f18.bin")
-    assert "f17.bin" not in out
-    assert "and 17 more" in out
+    assert "f05.bin" not in out  # beyond the 15 listed
+    assert "and 5 more" in out
 
 
 def test_folder_listing_shows_file_sizes_and_falls_back_to_count(capsys):
@@ -161,10 +160,10 @@ def test_space_summary_texts():
     assert ok is False and "6.0 GB too much" in text and "1.0 GB (1%)" in text
 
 
-def test_file_listing_shows_long_names_in_full_on_a_wide_terminal(capsys, monkeypatch):
+def test_file_list_shows_long_names_in_full_on_a_wide_terminal(capsys, monkeypatch):
     name = "The Mandalorian and Grogu 2026 IMAX 2160p UHD BDRip HEVC 10bit DV HDR TrueHD.7.1 Atmos MUSHR00M.mkv"
     monkeypatch.setattr(ui._CONSOLE, "width", 190)
-    ui.file_listing([(name, 26550095138), ("short.mkv", 29398729099)])
+    ui.folder_listing("/x/", [], 2, files=[(name, 26550095138), ("short.mkv", 29398729099)])
     out = capsys.readouterr().out
     assert name in out and "…" not in out
     assert "25 GB" in out and "27 GB" in out
@@ -174,7 +173,7 @@ def test_names_over_100_characters_are_trimmed_and_keep_their_ending(capsys, mon
     monkeypatch.setattr(ui._CONSOLE, "width", 250)
     long_name = "A" * 130 + ".mkv"
     exactly_100 = "B" * 96 + ".mkv"
-    ui.file_listing([(long_name, 2048), (exactly_100, 1024)])
+    ui.folder_listing("/x/", [], 2, files=[(long_name, 2048), (exactly_100, 1024)])
     out = capsys.readouterr().out
     shown = [line.split()[0] for line in out.splitlines() if ".mkv" in line]
     assert all(len(name) <= 100 for name in shown)

@@ -80,7 +80,12 @@ def parent_mtp_path(current: str, root: str = "/sdcard/") -> str:
     return parent + "/"
 
 
-_DIGITS = re.compile(r"(\d+)")
+def windows_path_to_wsl(path: str) -> str:
+    """``C:\\Users\\me\\adb.exe`` -> ``/mnt/c/Users/me/adb.exe`` (other paths are returned unchanged)."""
+    match = re.match(r"^([A-Za-z]):[\\/](.*)$", path or "")
+    if not match:
+        return path
+    return f"/mnt/{match.group(1).lower()}/" + match.group(2).replace("\\", "/")
 
 
 def natural_key(relpath: str) -> list:
@@ -91,5 +96,5 @@ def natural_key(relpath: str) -> list:
     """
     key: list = []
     for part in normalize_relpath(relpath).split("/"):
-        key.append([int(chunk) if chunk.isdigit() else chunk.lower() for chunk in _DIGITS.split(part)])
+        key.append([int(chunk) if chunk.isdigit() else chunk.lower() for chunk in re.split(r"(\d+)", part)])
     return key

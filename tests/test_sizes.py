@@ -68,7 +68,6 @@ def test_throughput_window_uses_last_five_copies():
     for _ in range(5):
         window.add(5000, 1.0)
     assert window.bytes_per_second() == 5000.0
-    assert window.overall_bytes_per_second() == (1000 + 3000 + 5 * 5000) / 7
 
 
 def test_display_path_keeps_folder_and_shortens_filename():

@@ -3,22 +3,34 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import sys
+import webbrowser
 from datetime import datetime
 
-from filesync.adb import build_shell_command, parse_devices, remote_dir_exists, resolve_adb_path, run_shell
-from filesync.config import load_env_file, normalize_adb_input, save_env_value
+from filesync import settings, ui
+from filesync.adb import (
+    build_shell_command,
+    devices_output,
+    is_wsl,
+    normalize_adb_input,
+    parse_devices,
+    remote_dir_exists,
+    resolve_adb_path,
+    run_shell,
+)
 from filesync.copy import Endpoint, dest_prefix_for, path_bytes, remove_stale_partials, source_job_stats, sync_directories
-from filesync.tuner import copy_jobs_mode
 from filesync.manifest import load_manifest
 from filesync.paths import is_ignored, join_mtp_path, join_relpath, parent_mtp_path, prune_ignore_prefixes
 from filesync.sizes import local_tree_size, parse_du_sk, parse_stat_sizes
 from filesync.space import check_dest_space
 from filesync.jobs import clear_job, endpoints as job_endpoints, load_job, record_result, retry_label, needs_retry
+from filesync.settings import save_setting
 from filesync.state import recall, recall_pc_dir, remember
-from filesync import ui
 
-LOG_DIR = "logs"
-MTP_ROOT = "/sdcard/"
+try:
+    from tkinter import Tk, filedialog
+except ImportError:  # python3-tk is not installed: "Type a path" still works
+    Tk = filedialog = None
 
 
 def parse_kind(text: str) -> str:
@@ -60,12 +72,12 @@ def select_device(devices: list[tuple[str, str | None]], choose) -> str | None:
 def select_local_directory(title: str, initialdir: str | None = None) -> str:
     """Open a folder picker. Returns "" if cancelled or no GUI is available.
 
-    tkinter is imported lazily: on Linux it needs the ``python3-tk`` package
-    and a display, and headless machines should still work via "Type a path".
+    On Linux tkinter needs the ``python3-tk`` package and a display; without them
+    this returns "" and the caller falls back to "Type a path".
     """
     try:
-        from tkinter import Tk, filedialog
-
+        if Tk is None:
+            raise ImportError("tkinter is not installed")
         root = Tk()
     except Exception:
         ui.warn("No folder picker available here (needs tkinter and a display). Use 'Type a path'.")
@@ -234,7 +246,7 @@ def list_phone_directories(adb: str, serial: str, current_path: str) -> list[str
     if listing is None:
         return None
     dirs, files = listing
-    at_root = current_path.rstrip("/") == MTP_ROOT.rstrip("/")
+    at_root = current_path.rstrip("/") == settings.PHONE_ROOT.rstrip("/")
     sized = _mtp_file_sizes(adb, serial, current_path) if files else None
     ui.folder_listing(current_path, dirs, files, at_root=at_root, files=sized)
     return dirs
@@ -243,17 +255,17 @@ def list_phone_directories(adb: str, serial: str, current_path: str) -> list[str
 def traverse_mtp_directories(
     adb: str,
     serial: str,
-    current_path: str = MTP_ROOT,
+    current_path: str = settings.PHONE_ROOT,
     ask=ui.ask,
 ) -> str | None:
     """Walk phone folders. `b` goes up; at `/sdcard/` it returns None (back)."""
     if not current_path:
-        current_path = MTP_ROOT
+        current_path = settings.PHONE_ROOT
     while True:
         directories = list_phone_directories(adb, serial, current_path)
         if directories is None:
-            if current_path.rstrip("/") != MTP_ROOT.rstrip("/"):
-                current_path = MTP_ROOT
+            if current_path.rstrip("/") != settings.PHONE_ROOT.rstrip("/"):
+                current_path = settings.PHONE_ROOT
                 continue
             return None
 
@@ -262,8 +274,8 @@ def traverse_mtp_directories(
         if lowered in ("0", "select"):
             return current_path
         if lowered in ("b", ".."):
-            parent = parent_mtp_path(current_path, MTP_ROOT)
-            if parent == current_path or current_path.rstrip("/") == MTP_ROOT.rstrip("/"):
+            parent = parent_mtp_path(current_path, settings.PHONE_ROOT)
+            if parent == current_path or current_path.rstrip("/") == settings.PHONE_ROOT.rstrip("/"):
                 return None
             current_path = parent
             continue
@@ -281,6 +293,23 @@ def traverse_mtp_directories(
         ui.warn("Enter 0 to use this folder, b to go back, or a folder number.")
 
 
+def get_logger() -> logging.Logger:
+    """The ``main`` logger, writing to ``logs/main_logger.log`` next to FileSync.py."""
+    logger = logging.getLogger("main")
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        try:
+            os.makedirs(settings.LOG_DIR, exist_ok=True)
+            handler: logging.Handler = logging.FileHandler(
+                os.path.join(settings.LOG_DIR, settings.LOG_FILENAME), encoding="utf-8"
+            )
+        except OSError:  # read-only folder: keep copying, just without a log file
+            handler = logging.NullHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+        logger.addHandler(handler)
+    return logger
+
+
 def run_once(
     source: Endpoint,
     dest: Endpoint,
@@ -289,60 +318,74 @@ def run_once(
     ignore_prefixes: list[str] | tuple[str, ...] = (),
     planned: dict | None = None,
 ) -> dict:
-    os.makedirs(LOG_DIR, exist_ok=True)
-    logger = logging.getLogger("main")
-    if not logger.handlers:
-        logger.setLevel(logging.INFO)
-        handler = logging.FileHandler(os.path.join(LOG_DIR, "main_logger.log"), encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
-        logger.addHandler(handler)
     return sync_directories(
         source,
         dest,
         adb=adb,
-        logger=logger,
+        logger=get_logger(),
         dest_prefix=dest_prefix,
         ignore_prefixes=ignore_prefixes,
         planned=planned,
     )
 
 
-def resolve_adb_or_prompt(ask=ui.ask) -> str | None:
-    """Find ADB; if it can't be found, ask once for its location and remember it.
+def resolve_adb_or_prompt(ask=ui.ask, open_url=webbrowser.open) -> str | None:
+    """Find ADB; if it can't be found, point the user to Google's download and ask for its location.
 
-    The answer is saved as ``ADB_PATH`` in ``.env`` next to FileSync.py so the
-    user is never asked again. Returns None if the user skips.
+    The answer is saved as ``ADB_PATH`` in ``localsettings.py`` next to FileSync.py
+    so the user is never asked again. Returns None if the user skips.
     """
     try:
         return resolve_adb_path()
     except FileNotFoundError as exc:
         ui.error(str(exc))
-    ui.hint("Enter the path to adb (or to its platform-tools folder). Press Enter to cancel.")
+    # Under WSL the phone's USB is only visible to Windows, so it needs the Windows build.
+    windows = sys.platform == "win32" or is_wsl()
+    system = "windows" if windows else "darwin" if sys.platform == "darwin" else "linux"
+    ui.info("adb (Google's Android platform-tools) is not installed, or FileSync cannot find it.")
+    ui.hint(f"Download it from Google: {settings.ADB_DOWNLOAD_PAGE}")
+    ui.hint(f"Direct download for your system: {settings.ADB_DOWNLOAD_ZIP.format(os=system)}")
+    if windows:
+        ui.hint(r"Unzip it (for example to C:\platform-tools), then enter that folder below.")
+        if is_wsl():
+            ui.hint("You are in WSL: use the Windows download, because only Windows can see the phone's USB.")
+    elif sys.platform == "darwin":
+        ui.hint("Or install it with: brew install android-platform-tools")
+    else:
+        ui.hint("Or install it with: sudo apt install adb   (Debian/Ubuntu)")
+    if ask("Open the download page in your browser? [Y/n]: ").strip().lower() not in ("n", "no"):
+        try:
+            opened = open_url(settings.ADB_DOWNLOAD_PAGE)
+        except Exception:  # no browser available (headless, WSL without a handler)
+            opened = False
+        if not opened:
+            ui.warn("Could not open a browser. Copy the link above into one.")
+    ui.hint("Then enter the path to adb (or to its platform-tools folder). Press Enter to cancel.")
     while True:
         typed = ask("ADB path: ").strip()
         if not typed:
             return None
         adb = normalize_adb_input(typed)
         if adb:
-            os.environ["ADB_PATH"] = adb
+            settings.ADB_PATH = adb
             try:
-                saved = save_env_value("ADB_PATH", adb)
+                saved = save_setting("ADB_PATH", adb)
                 ui.success(f"Saved ADB_PATH to {saved}")
             except OSError as exc:
-                ui.warn(f"Using it for this run only (could not write .env: {exc})")
+                ui.warn(f"Using it for this run only (could not write localsettings.py: {exc})")
             return adb
         ui.warn("No adb found there. Try the full path to adb, or the platform-tools folder.")
 
 
-def _prompt_mtp_endpoint(start_path: str = MTP_ROOT) -> tuple[Endpoint | None, str | None]:
+def _prompt_mtp_endpoint(start_path: str = settings.PHONE_ROOT) -> tuple[Endpoint | None, str | None]:
     """Resolve ADB, pick a device, walk folders. None endpoint means user went back."""
     adb = resolve_adb_or_prompt()
     if adb is None:
         return Endpoint(kind="mtp", path=""), None
 
     try:
-        output = subprocess.check_output([adb, "devices", "-l"], encoding="utf-8", errors="replace")
-    except (subprocess.CalledProcessError, OSError) as exc:
+        output = devices_output(adb)
+    except (subprocess.SubprocessError, OSError) as exc:
         ui.error(f"Error listing devices: {exc}")
         return Endpoint(kind="mtp", path=""), adb
 
@@ -354,7 +397,7 @@ def _prompt_mtp_endpoint(start_path: str = MTP_ROOT) -> tuple[Endpoint | None, s
     serial = select_device(devices, choose=ui.ask)
     if serial is None:
         return None, adb
-    path = traverse_mtp_directories(adb, serial, current_path=start_path or MTP_ROOT)
+    path = traverse_mtp_directories(adb, serial, current_path=start_path or settings.PHONE_ROOT)
     if path is None:
         return None, adb
     return Endpoint(kind="mtp", path=path, device=serial), adb
@@ -383,7 +426,7 @@ def prompt_kind(label: str, ask=ui.ask, allow_back: bool = False) -> str | None:
 def _prompt_endpoint(
     label: str,
     allow_back: bool = False,
-    start_mtp: str = MTP_ROOT,
+    start_mtp: str = settings.PHONE_ROOT,
 ) -> tuple[Endpoint | None, str | None]:
     while True:
         kind = prompt_kind(label, allow_back=allow_back)
@@ -506,7 +549,7 @@ def prompt_ignore_folders(
             ui.hint("Measuring the total size…")
             source_total = path_bytes(source, "", adb)
         to_copy = max(0, source_total - sum(size_of(rel) for rel in ignored))
-        shown_files = ui.ordered_files(files, ui.SKIP_FILE_LIMIT)
+        shown_files = ui.ordered_files(files, settings.SKIP_FILE_LIMIT)
         skipped_files = {
             name for name, _size in shown_files if is_ignored(join_relpath(current, name), list(ignored))
         }
@@ -562,9 +605,6 @@ def prompt_ignore_folders(
         ui.warn("Type a folder or file number, 0 when finished, or b to go back.")
 
 
-_WINDOWS_BAD_NAME_CHARS = '<>:"|?*'
-
-
 def folder_name_problem(name: str, windows_rules: bool = False) -> str:
     """Why ``name`` can't be a single folder name, or "" if it is fine."""
     if not name:
@@ -576,7 +616,7 @@ def folder_name_problem(name: str, windows_rules: bool = False) -> str:
     if any(ord(ch) < 32 for ch in name):
         return "A folder name can't contain control characters."
     if windows_rules:
-        bad = sorted({ch for ch in name if ch in _WINDOWS_BAD_NAME_CHARS})
+        bad = sorted({ch for ch in name if ch in '<>:"|?*'})
         if bad:
             return f"Windows folders can't contain {' '.join(bad)}"
         if name.endswith((" ", ".")):
@@ -732,8 +772,8 @@ def resume_job(job: dict, adb_resolver=None, list_devices=None) -> tuple | None:
         if adb is None:
             return None
         try:
-            output = (list_devices or _adb_devices_output)(adb)
-        except (subprocess.CalledProcessError, OSError) as exc:
+            output = (list_devices or devices_output)(adb)
+        except (subprocess.SubprocessError, OSError) as exc:
             ui.error(f"Error listing devices: {exc}")
             return None
         serials = [serial for serial, _model in parse_devices(output)]
@@ -751,10 +791,6 @@ def resume_job(job: dict, adb_resolver=None, list_devices=None) -> tuple | None:
                 ui.warn(f"Phone {endpoint.device} is not connected.")
                 return None
     return source, dest, adb, list(job.get("ignore") or []), job.get("prefix") or ""
-
-
-def _adb_devices_output(adb: str) -> str:
-    return subprocess.check_output([adb, "devices", "-l"], encoding="utf-8", errors="replace")
 
 
 def confirm_copy(
@@ -836,15 +872,14 @@ def choose_skips_and_destination(
 
 
 def main() -> None:
-    load_env_file()
     run_id = datetime.now().strftime("%d %B %Y - %H:%M:%S")
     ui.header("FileSync", run_id)
     ui.hint("Copy files phone ↔ PC and keep original timestamps.")
 
     last_dest: Endpoint | None = None
     last_dest_adb: str | None = None
-    last_mtp_source = recall("phone_source") or MTP_ROOT
-    last_mtp_dest = recall("phone_destination") or MTP_ROOT
+    last_mtp_source = recall("phone_source") or settings.PHONE_ROOT
+    last_mtp_dest = recall("phone_destination") or settings.PHONE_ROOT
 
     retry_job: dict | None = None
     saved_job = load_job()
@@ -930,16 +965,6 @@ def main() -> None:
         if decision == "cancel":
             ui.warn("Cancelled.")
         else:
-            fixed_jobs, auto_tune = copy_jobs_mode()
-            copy_files = int(stats.get("copy_files") or 0)
-            parallel = copy_files > 1 and (
-                (source.kind == "mtp" and dest.kind == "local")
-                or (source.kind == "local" and dest.kind == "mtp")
-            )
-            if parallel and auto_tune:
-                ui.hint("Parallel workers: auto (tuned at start of copy).")
-            elif parallel and fixed_jobs and fixed_jobs > 1:
-                ui.hint(f"Parallel copy: {fixed_jobs} workers (FILESYNC_JOBS).")
             try:
                 counts = run_once(
                     source,
@@ -952,6 +977,7 @@ def main() -> None:
                 last_dest = dest
                 last_dest_adb = dest_adb
             except Exception as exc:
+                get_logger().exception("Error during sync")
                 ui.error(f"Error during sync: {exc}")
                 counts = {
                     "copied": 0,
@@ -983,3 +1009,11 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         ui.warn("\nCancelled.")
+        sys.exit(130)
+    except Exception:
+        get_logger().exception("Unexpected error")
+        ui.error(
+            "FileSync hit an unexpected error. Details are in "
+            f"{os.path.join(settings.LOG_DIR, settings.LOG_FILENAME)}"
+        )
+        sys.exit(1)

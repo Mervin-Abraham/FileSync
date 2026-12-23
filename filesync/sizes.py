@@ -129,20 +129,15 @@ def eta_seconds(remaining_bytes: int, bytes_per_second: float) -> float | None:
 class ThroughputWindow:
     """Last N completed copies. Speed = sum(bytes) / sum(seconds).
 
-    Matches rsync's short sliding window, sampled per file because ADB
-    pull/push only report size after the whole file finishes.
+    Matches rsync's short sliding window, sampled once per finished file.
     """
 
     def __init__(self, maxlen: int = 5):
         self._samples: deque[tuple[int, float]] = deque(maxlen=maxlen)
-        self._all_bytes = 0
-        self._all_seconds = 0.0
 
     def add(self, nbytes: int, seconds: float) -> None:
         if nbytes > 0 and seconds > 0:
             self._samples.append((nbytes, seconds))
-            self._all_bytes += nbytes
-            self._all_seconds += seconds
 
     def bytes_per_second(self) -> float:
         """Recent window — shown as live speed."""
@@ -153,12 +148,6 @@ class ThroughputWindow:
         if total_time <= 0:
             return 0.0
         return total_bytes / total_time
-
-    def overall_bytes_per_second(self) -> float:
-        """All copies this run — used for ETA so early skips don't inflate it."""
-        if self._all_seconds <= 0:
-            return 0.0
-        return self._all_bytes / self._all_seconds
 
 
 def display_path(relpath: str, max_len: int = 72) -> str:

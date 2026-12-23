@@ -7,6 +7,10 @@ from datetime import datetime, timezone
 
 from filesync.adb import build_shell_command, run_shell
 
+if sys.platform == "win32":
+    import pywintypes
+    import win32file
+
 
 @dataclass
 class FileTimes:
@@ -48,9 +52,6 @@ def android_touch_args(times: FileTimes) -> list[str]:
 
 def read_local_times(path: str) -> FileTimes:
     if sys.platform == "win32":
-        import pywintypes
-        import win32file
-
         handle = win32file.CreateFile(
             path,
             win32file.GENERIC_READ,
@@ -77,9 +78,6 @@ def read_local_times(path: str) -> FileTimes:
 def write_local_times(path: str, times: FileTimes) -> None:
     atime = times.atime or times.mtime
     if sys.platform == "win32":
-        import pywintypes
-        import win32file
-
         stamp_mtime = pywintypes.Time(times.mtime)
         stamp_atime = pywintypes.Time(atime)
         stamp_birth = pywintypes.Time(times.effective_birth())
@@ -105,13 +103,10 @@ def write_local_times(path: str, times: FileTimes) -> None:
     os.utime(path, (atime, times.mtime))
 
 
-_STAT_FORMATS = ("%Y", "%Y %X", "%Y %X %Z", "%Y %X %W")
-
-
 def read_android_times(adb: str, serial: str, remote: str) -> FileTimes | None:
     """Read mtime from the phone. Prefer simple `%Y`; GNU `%W` often fails."""
     commands: list[tuple[str, ...]] = []
-    for fmt in _STAT_FORMATS:
+    for fmt in ("%Y", "%Y %X", "%Y %X %Z", "%Y %X %W"):
         commands.append(("stat", "-c", fmt, remote))
         commands.append(("toybox", "stat", "-c", fmt, remote))
     commands.append(("date", "-r", remote, "+%s"))

@@ -1,8 +1,9 @@
 from pathlib import Path
 import sys
-from unittest.mock import MagicMock
 
 import pytest
+
+from filesync import settings
 
 from filesync.copy import Endpoint, dest_prefix_for, same_size, sync_directories
 from filesync.manifest import (
@@ -291,7 +292,7 @@ def test_local_to_mtp_without_manifest_uses_pc_file_times(tmp_path: Path, monkey
 
     source = Endpoint(kind="local", path=str(src))
     dest = Endpoint(kind="mtp", path="/sdcard/", device="SERIAL")
-    assert dest_prefix_for(source) == ""
+    assert dest_prefix_for(source) == "Phone Backup"  # no manifest: nested like any other folder
 
     result = sync_directories(
         source,
@@ -304,7 +305,7 @@ def test_local_to_mtp_without_manifest_uses_pc_file_times(tmp_path: Path, monkey
 
     assert result["copied"] == 1
     assert len(touched) == 1
-    assert touched[0][0] == "/sdcard/DCIM/Camera/pic.jpg"
+    assert touched[0][0] == "/sdcard/Phone Backup/DCIM/Camera/pic.jpg"
     assert touched[0][1].mtime == 1700000123
     assert touched[0][1].atime == 1700000100
     if sys.platform == "win32":
@@ -466,16 +467,24 @@ def test_dest_prefix_for_wraps_folder_name_except_backup_and_sdcard(tmp_path: Pa
     assert dest_prefix_for(Endpoint("mtp", "/sdcard/", device="X")) == ""
     assert dest_prefix_for(Endpoint("mtp", "/sdcard", device="X")) == ""
 
-    deleted = tmp_path / "Phone Backup 2"
-    deleted.mkdir()
-    (deleted / "DCIM").mkdir()
-    (deleted / "Pictures").mkdir()
-    assert dest_prefix_for(Endpoint("local", str(deleted))) == ""
-
     only_dcim = tmp_path / "DCIM"
     only_dcim.mkdir()
     (only_dcim / "Camera").mkdir()
     assert dest_prefix_for(Endpoint("local", str(only_dcim))) == "DCIM"
+
+
+def test_every_folder_is_nested_under_its_own_name_whatever_it_holds(tmp_path: Path):
+    for name, subfolders in {
+        "Picsart": [],
+        "Phone Backup 2": ["DCIM", "Pictures"],  # looks like a phone, but names decide nothing
+        "me": ["Documents", "Music", "Android"],
+        "Samsung backup": ["Samsung", "WhatsApp", "MIUI"],
+    }.items():
+        root = tmp_path / name
+        root.mkdir()
+        for sub in subfolders:
+            (root / sub).mkdir()
+        assert dest_prefix_for(Endpoint("local", str(root))) == name
 
 
 def test_mtp_dest_mkdir_parent_before_push(tmp_path: Path, monkeypatch):
@@ -715,16 +724,6 @@ def test_planned_sync_only_visits_files_not_already_on_dest(tmp_path: Path, monk
     assert result["skipped_bytes"] == 5
 
 
-def test_resolve_copy_jobs_defaults_and_caps():
-    from filesync.copy import resolve_copy_jobs
-
-    assert resolve_copy_jobs({}) == 4
-    assert resolve_copy_jobs({"FILESYNC_JOBS": "6"}) == 6
-    assert resolve_copy_jobs({"FILESYNC_JOBS": "99"}) == 8
-    assert resolve_copy_jobs({"FILESYNC_JOBS": "0"}) == 1
-    assert resolve_copy_jobs({"FILESYNC_JOBS": "nope"}) == 4
-
-
 def test_parallel_mtp_to_local_uses_concurrent_workers(tmp_path: Path, monkeypatch):
     import threading
     import time
@@ -781,7 +780,7 @@ def test_copy_bytes_reports_progress_from_size_watcher(tmp_path, monkeypatch):
         if len(seen) >= 3:
             got_three.set()
 
-    monkeypatch.setattr(copy_mod, "PROGRESS_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(settings, "PROGRESS_POLL_SECONDS", 0.01)
     with copy_mod._SizeWatcher(lambda: next(sizes, 30), record):
         assert got_three.wait(timeout=5)
     assert seen[:3] == [10, 20, 30]
@@ -801,7 +800,6 @@ def test_tuning_probe_files_are_not_copied_twice(tmp_path, monkeypatch):
     import filesync.copy as copy_mod
 
     calls = collections.Counter()
-    monkeypatch.delenv("FILESYNC_JOBS", raising=False)
     monkeypatch.setattr(
         copy_mod, "copy_bytes", lambda source, dest, relpath, adb, dest_relpath=None, **kw: calls.update([relpath])
     )
@@ -831,7 +829,6 @@ def _stub_mtp_copy(monkeypatch, copy_mod):
     import collections
 
     calls = collections.Counter()
-    monkeypatch.delenv("FILESYNC_JOBS", raising=False)
     monkeypatch.setattr(
         copy_mod, "copy_bytes", lambda source, dest, relpath, adb, dest_relpath=None, **kw: calls.update([relpath])
     )
