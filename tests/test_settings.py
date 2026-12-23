@@ -28,7 +28,7 @@ def test_localsettings_overrides_defaults(tmp_path):
     f.write_text(
         "import os\n"
         "# comments and helper code are fine\n"
-        "_base = '/data'\n"
+        f"_base = {str(tmp_path / 'data')!r}\n"
         "ADB_PATH = r'C:\\\\platform-tools\\\\adb.exe'\n"
         "COPY_JOBS = 1\n"
         "FREE_SPACE_RESERVE = 0.05\n"
@@ -41,7 +41,7 @@ def test_localsettings_overrides_defaults(tmp_path):
     applied = load_local_settings(str(f), target)
     assert set(applied) == {"ADB_PATH", "COPY_JOBS", "FREE_SPACE_RESERVE", "MAX_NAME_CHARS", "LOG_DIR", "STATE_FILE"}
     assert target["COPY_JOBS"] == 1 and target["FREE_SPACE_RESERVE"] == 0.05 and target["MAX_NAME_CHARS"] == 80
-    assert target["LOG_DIR"] == "/data/filesync-logs"  # an absolute path is kept as is
+    assert target["LOG_DIR"] == os.path.normpath(str(tmp_path / "data") + "/filesync-logs")  # an absolute path is kept
     assert target["STATE_FILE"] == os.path.join(settings.PROJECT_DIR, "state", "mine.json")  # relative to FileSync.py
     assert target["ADB_PATH"].endswith("adb.exe")
 
