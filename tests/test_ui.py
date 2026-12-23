@@ -117,3 +117,14 @@ def test_transfer_dashboard_ignores_progress_for_unknown_file():
     dash = ui.TransferDashboard(["a.bin"], total_bytes=10, copy_bytes=10)
     dash.update_progress("a.bin", 5)
     assert dash._inflight == {}
+
+
+def test_transfer_dashboard_clear_active_does_not_count_file_done():
+    dash = ui.TransferDashboard(["a.bin", "b.bin"], total_bytes=2000, copy_bytes=2000)
+    with dash:
+        dash.update_file("a.bin", 1000)
+        dash.update_progress("a.bin", 300)
+        dash.clear_active("a.bin")
+    assert dash._active == {}
+    assert dash._inflight == {}
+    assert dash.done_files == 0

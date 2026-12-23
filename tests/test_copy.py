@@ -825,3 +825,66 @@ def test_tuning_probe_files_are_not_copied_twice(tmp_path, monkeypatch):
     assert result["copied_bytes"] == 40000
     assert set(calls) == set(names)
     assert max(calls.values()) == 1
+
+
+def _stub_mtp_copy(monkeypatch, copy_mod):
+    import collections
+
+    calls = collections.Counter()
+    monkeypatch.delenv("FILESYNC_JOBS", raising=False)
+    monkeypatch.setattr(
+        copy_mod, "copy_bytes", lambda source, dest, relpath, adb, dest_relpath=None, **kw: calls.update([relpath])
+    )
+    monkeypatch.setattr(copy_mod, "apply_times", lambda *a, **k: None)
+    monkeypatch.setattr(copy_mod, "cleanup_stale_partials", lambda *a, **k: None)
+    monkeypatch.setattr(copy_mod, "ensure_remote_parent", lambda *a, **k: None)
+    return calls
+
+
+def test_tuning_probe_reports_to_dashboard_before_main_run(tmp_path, monkeypatch):
+    import filesync.copy as copy_mod
+
+    _stub_mtp_copy(monkeypatch, copy_mod)
+    names = [f"f{i:02d}.bin" for i in range(40)]
+    for name in names:
+        (tmp_path / name).write_bytes(b"x" * 1000)
+    seen = {}
+    real_run = copy_mod._run_parallel_sync
+
+    def spy(relpaths, **kw):
+        seen["done_before_main"] = kw["progress"].done_files
+        seen["remaining"] = list(relpaths)
+        seen["copied_before_main"] = kw["counts"]["copied"]
+        return real_run(relpaths, **kw)
+
+    monkeypatch.setattr(copy_mod, "_run_parallel_sync", spy)
+    planned = {"copy_relpaths": names, "relpaths": names, "bytes": 40000, "copy_bytes": 40000}
+    result = sync_directories(
+        Endpoint("local", str(tmp_path)), Endpoint("mtp", "/sdcard/T", "SER"), "adb", None,
+        mtp_manifest_dir=str(tmp_path / "m"), planned=planned,
+    )
+    # probe files were already counted on the dashboard while they were copying
+    assert seen["done_before_main"] > 0
+    assert seen["copied_before_main"] == seen["done_before_main"]
+    assert len(seen["remaining"]) == 40 - seen["done_before_main"]
+    assert result["copied"] == 40 and result["failed"] == 0
+
+
+def test_big_files_skip_the_tuning_probe(tmp_path, monkeypatch):
+    import filesync.copy as copy_mod
+
+    calls = _stub_mtp_copy(monkeypatch, copy_mod)
+    names = [f"ep{i:02d}.mkv" for i in range(28)]
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    monkeypatch.setattr(
+        copy_mod, "_benchmark_parallel_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("probed"))
+    )
+    big = 5 * 1024**3
+    planned = {"copy_relpaths": names, "relpaths": names, "bytes": big * 28, "copy_bytes": big * 28}
+    result = sync_directories(
+        Endpoint("local", str(tmp_path)), Endpoint("mtp", "/sdcard/T", "SER"), "adb", None,
+        mtp_manifest_dir=str(tmp_path / "m"), planned=planned,
+    )
+    assert set(calls) == set(names) and max(calls.values()) == 1
+    assert result["failed"] == 0

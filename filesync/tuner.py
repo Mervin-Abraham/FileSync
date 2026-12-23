@@ -9,6 +9,9 @@ MIN_COPY_JOBS = 2
 PROBE_CANDIDATES = (2, 4, 6, 8)
 PROBE_FILES_PER_CANDIDATE = 8
 MIN_FILES_TO_PROBE = 16
+# Above this average file size one USB stream is the bottleneck, so extra workers
+# barely help and a probe would just move gigabytes before the real copy starts.
+PROBE_MAX_AVG_BYTES = 64 * 1024 * 1024
 ADJUST_EVERY = 50
 IMPROVE_RATIO = 1.08
 DEGRADE_RATIO = 0.92
@@ -32,6 +35,15 @@ def copy_jobs_mode(env: dict | None = None) -> tuple[int | None, bool]:
     except ValueError:
         return None, True
     return max(1, min(jobs, MAX_COPY_JOBS)), False
+
+
+def should_probe(file_count: int, total_bytes: int = 0) -> bool:
+    """Probe worker counts only for many, smallish files, where parallelism pays off."""
+    if file_count < MIN_FILES_TO_PROBE:
+        return False
+    if total_bytes and total_bytes / file_count > PROBE_MAX_AVG_BYTES:
+        return False
+    return True
 
 
 def probe_optimal_jobs(
