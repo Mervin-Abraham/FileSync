@@ -298,3 +298,80 @@ def test_resolve_adb_or_prompt_blank_cancels(monkeypatch):
 
     monkeypatch.setattr(FileSync, "resolve_adb_path", lambda: (_ for _ in ()).throw(FileNotFoundError("nope")))
     assert FileSync.resolve_adb_or_prompt(ask=lambda _p: "") is None
+
+
+def _space(free_gb, need_gb, total_gb=100):
+    from filesync.space import check_space
+
+    gb = 1024**3
+    return check_space(free_gb * gb, total_gb * gb, need_gb * gb)
+
+
+def test_confirm_copy_blocks_start_when_not_enough_space():
+    from FileSync import Endpoint, confirm_copy
+
+    src, dst = Endpoint("local", "/a"), Endpoint("local", "/b")
+    answers = iter(["1", "y", "2"])
+    assert confirm_copy(src, dst, ask=lambda _p: next(answers), space=_space(5, 10)) == "cancel"
+    assert confirm_copy(src, dst, ask=lambda _p: "b", space=_space(5, 10)) == "back"
+
+
+def test_confirm_copy_allows_start_with_enough_or_unknown_space():
+    from FileSync import Endpoint, confirm_copy
+
+    src, dst = Endpoint("local", "/a"), Endpoint("local", "/b")
+    assert confirm_copy(src, dst, ask=lambda _p: "1", space=_space(50, 10)) == "start"
+    assert confirm_copy(src, dst, ask=lambda _p: "1", space=None, space_unknown=True) == "start"
+
+
+def test_traverse_local_directories_walks_and_shows_files(tmp_path, capsys):
+    from FileSync import traverse_local_directories
+
+    (tmp_path / "Movies" / "Sub").mkdir(parents=True)
+    (tmp_path / "Movies" / "film.mkv").write_bytes(b"x" * 2048)
+    answers = iter(["1", "0"])  # open Movies, use it
+    picked = traverse_local_directories(str(tmp_path), ask=lambda _p: next(answers))
+    assert picked == str(tmp_path / "Movies")
+    out = capsys.readouterr().out
+    assert "film.mkv" in out and "2.0 KB" in out
+
+
+def test_traverse_local_directories_up_and_absolute_jump(tmp_path):
+    from FileSync import traverse_local_directories
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    answers = iter(["1", "b", str(tmp_path / "b"), "0"])
+    assert traverse_local_directories(str(tmp_path), ask=lambda _p: next(answers)) == str(tmp_path / "b")
+
+
+def test_prompt_local_directory_option_three_browses_in_terminal(tmp_path):
+    from FileSync import prompt_local_directory
+
+    answers = iter(["3"])
+    result = prompt_local_directory("source", ask=lambda _p: next(answers), traverse=lambda start, ask: str(tmp_path))
+    assert result == str(tmp_path)
+
+
+def test_phone_listing_shows_file_sizes(monkeypatch, capsys):
+    from FileSync import list_phone_directories
+
+    def fake_run_shell(_adb, _serial, args):
+        command = args[2] if args[:2] == ["sh", "-c"] else " ".join(args)
+        out = "DCIM/\nmovie.mkv\n" if command.startswith("ls") else "7340032 /sdcard/Movies/movie.mkv\n"
+        return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+
+    monkeypatch.setattr("FileSync.run_shell", fake_run_shell)
+    assert list_phone_directories("adb", "serial", "/sdcard/Movies/") == ["DCIM"]
+    out = capsys.readouterr().out
+    assert "movie.mkv" in out and "7.0 MB" in out
+
+
+def test_child_files_local_and_phone(tmp_path, monkeypatch):
+    from FileSync import Endpoint, list_child_files
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "a.bin").write_bytes(b"123")
+    assert list_child_files(Endpoint("local", str(tmp_path)), "sub", None) == [("a.bin", 3)]
+    monkeypatch.setattr("FileSync._mtp_file_sizes", lambda *a: None)
+    assert list_child_files(Endpoint("mtp", "/sdcard/", "S"), "", "adb") == []

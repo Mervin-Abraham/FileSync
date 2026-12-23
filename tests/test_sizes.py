@@ -81,3 +81,10 @@ def test_display_path_keeps_folder_and_shortens_filename():
     assert short.endswith(".png")
     assert "…" in short
     assert not short.startswith("…")
+
+
+def test_parse_stat_sizes_keeps_names_with_spaces_and_drops_paths():
+    from filesync.sizes import parse_stat_sizes
+
+    out = "1048576 /sdcard/Movies/My Film (2020).mkv\n  300 /sdcard/Movies/a.txt\nnot a stat line\nDCIM/\n"
+    assert parse_stat_sizes(out) == [("My Film (2020).mkv", 1048576), ("a.txt", 300)]

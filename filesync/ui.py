@@ -109,6 +109,8 @@ def recap(
     dest,
     ignored: list[str] | None = None,
     stats: dict | None = None,
+    space=None,
+    space_unknown: bool = False,
 ) -> None:
     src = format_endpoint(source)
     dst = format_endpoint(dest)
@@ -133,6 +135,7 @@ def recap(
     job = _job_line(files, nbytes)
     to_copy = _job_line(copy_files, copy_bytes) if already_files or already_bytes else ""
     already = _job_line(already_files, already_bytes)
+    space_line, space_ok = space_summary(space, space_unknown)
     if _RICH:
         body = Text()
         body.append("Source  ", style="dim")
@@ -154,8 +157,18 @@ def recap(
             if ignored_files:
                 skip += f"  ({ignored_files:,} files)"
             body.append(skip, style="yellow")
+        if space_line:
+            body.append("\nSpace   ", style="dim")
+            body.append(space_line, style="green" if space_ok else "bold red")
         _CONSOLE.print()
-        _CONSOLE.print(Panel(body, title="Ready to copy", border_style="cyan", padding=(1, 2)))
+        _CONSOLE.print(
+            Panel(
+                body,
+                title="Ready to copy" if space_ok is not False else "Not enough space",
+                border_style="red" if space_ok is False else "cyan",
+                padding=(1, 2),
+            )
+        )
         return
     print("\nReady to copy")
     print(f"  Source: {src}")
@@ -169,6 +182,25 @@ def recap(
     if ignored:
         extra = f"  ({ignored_files:,} files)" if ignored_files else ""
         print("  Skip:   " + ", ".join(f"{item}/" for item in ignored) + extra)
+    if space_line:
+        print(f"  Space:  {space_line}")
+
+
+def space_summary(space, unknown: bool = False) -> tuple[str, bool | None]:
+    """One recap line about free space on the destination, and whether it passes (None = unknown)."""
+    if space is None:
+        if unknown:
+            return "Could not read free space on the destination, so it was not checked", None
+        return "", True
+    free = format_size(space.free)
+    total = format_size(space.total)
+    if space.ok:
+        return f"{free} free of {total}, {format_size(space.free_after)} left after copy", True
+    return (
+        f"Only {free} free of {total}. This copy needs {format_size(space.need)} and the destination "
+        f"must keep {format_size(space.reserve)} (1%) free, so {format_size(space.shortfall)} too much",
+        False,
+    )
 
 
 def summary(counts: dict) -> None:
@@ -223,17 +255,47 @@ def _folder_label(name: str, nbytes: int | None = None, tag: str = "") -> str:
     return "  ".join(parts)
 
 
+FILE_LIST_LIMIT = 15
+
+
+def file_listing(files: list[tuple[str, int]], limit: int = FILE_LIST_LIMIT) -> None:
+    """Files in the current folder with their sizes, largest first (not selectable)."""
+    if not files:
+        return
+    ordered = sorted(files, key=lambda item: (-item[1], item[0].lower()))
+    total = sum(size for _name, size in ordered)
+    shown = ordered[:limit]
+    width = 56
+    if _CONSOLE is not None:
+        width = max(32, min(72, int(_CONSOLE.width) - 24))
+    lines = [f"  {len(ordered):,} files here, {format_size(total)}"]
+    for name, size in shown:
+        lines.append(f"    {display_path(name, width):<{min(width, 60)}}  {format_size(size):>9}")
+    rest = ordered[limit:]
+    if rest:
+        lines.append(f"    … and {len(rest):,} more, {format_size(sum(size for _n, size in rest))}")
+    if _RICH:
+        _CONSOLE.print("\n".join(lines), style="dim", highlight=False, markup=False)
+    else:
+        print("\n".join(lines))
+
+
 def folder_listing(
     path: str,
     dirs: list[str],
     file_count: int,
     at_root: bool = False,
+    files: list[tuple[str, int]] | None = None,
+    dir_sizes: dict[str, int] | None = None,
 ) -> None:
     back_label = "Back" if at_root else "Up one level"
     options = [("0", "Use this folder"), ("b", back_label)]
-    options.extend((str(index), f"{name}/") for index, name in enumerate(dirs, 1))
+    dir_sizes = dir_sizes or {}
+    options.extend((str(index), _folder_label(name, dir_sizes.get(name))) for index, name in enumerate(dirs, 1))
     menu(f"Folder  {path}", options)
-    if file_count:
+    if files:
+        file_listing(files)
+    elif file_count:
         hint(f"{file_count:,} files here")
 
 
@@ -243,6 +305,7 @@ def ignore_listing(
     ignored_labels: set[str],
     at_root: bool,
     dir_sizes: dict[str, int] | None = None,
+    files: list[tuple[str, int]] | None = None,
 ) -> None:
     back_label = "Back" if at_root else "Up one level"
     options = [("0", "Done — start copying"), ("b", back_label)]
@@ -254,6 +317,8 @@ def ignore_listing(
         tag = "[won't copy]" if skipped else ""
         options.append((str(index), _folder_label(name, dir_sizes.get(name), tag)))
     menu(f"Skip folders  {path}", options)
+    if files:
+        file_listing(files)
 
 
 def skip_folder_action(name: str, skipped: bool) -> None:

@@ -11,7 +11,8 @@ from filesync.copy import Endpoint, dest_prefix_for, source_job_stats, sync_dire
 from filesync.tuner import copy_jobs_mode
 from filesync.manifest import load_manifest
 from filesync.paths import is_ignored, join_mtp_path, join_relpath, parent_mtp_path, prune_ignore_prefixes
-from filesync.sizes import local_tree_size, parse_du_sk
+from filesync.sizes import local_tree_size, parse_du_sk, parse_stat_sizes
+from filesync.space import check_dest_space
 from filesync import ui
 
 LOG_DIR = "logs"
@@ -77,14 +78,77 @@ def select_local_directory(title: str) -> str:
     return path if os.path.isabs(path) else os.path.abspath(path)
 
 
-def prompt_local_directory(label: str, ask=ui.ask, browse=select_local_directory) -> str | None:
+def list_local_folder(path: str) -> tuple[list[str], list[tuple[str, int]]] | None:
+    """Sub-folder names and (file name, size) pairs of a PC folder, or None if it can't be opened."""
+    try:
+        entries = sorted(os.scandir(path), key=lambda entry: entry.name.lower())
+    except OSError:
+        return None
+    dirs: list[str] = []
+    files: list[tuple[str, int]] = []
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                dirs.append(entry.name)
+            elif entry.is_file():
+                files.append((entry.name, entry.stat().st_size))
+        except OSError:
+            continue
+    return dirs, files
+
+
+def traverse_local_directories(start: str | None = None, ask=ui.ask) -> str | None:
+    """Walk PC folders in the terminal, listing files with sizes. Same keys as the phone browser."""
+    current = os.path.abspath(os.path.expanduser(start or "~"))
     while True:
-        ui.menu(f"{label} folder", [("1", "Browse…"), ("2", "Type a path"), ("b", "Back")])
+        listing = list_local_folder(current)
+        parent = os.path.dirname(current)
+        at_root = parent == current
+        if listing is None:
+            ui.warn(f"Can't open {current}")
+            if at_root:
+                return None
+            current = parent
+            continue
+        dirs, files = listing
+        ui.folder_listing(current, dirs, len(files), at_root=at_root, files=files)
+        choice = ask("Choice: ").strip().strip('"')
+        lowered = choice.lower()
+        if lowered in ("0", "select"):
+            return current
+        if lowered in ("b", ".."):
+            if at_root:
+                return None
+            current = parent
+            continue
+        if choice.isdigit() and 1 <= int(choice) <= len(dirs):
+            current = os.path.join(current, dirs[int(choice) - 1])
+            continue
+        typed = os.path.expanduser(choice)
+        if choice and os.path.isabs(typed) and os.path.isdir(typed):
+            current = os.path.abspath(typed)
+            continue
+        ui.warn("Enter 0 to use this folder, b to go up, a folder number, or a full path.")
+
+
+def prompt_local_directory(
+    label: str, ask=ui.ask, browse=select_local_directory, traverse=traverse_local_directories
+) -> str | None:
+    while True:
+        ui.menu(
+            f"{label} folder",
+            [("1", "Browse…"), ("2", "Type a path"), ("3", "Browse here (shows file sizes)"), ("b", "Back")],
+        )
         choice = ask("Choice: ").strip()
         if choice.lower() == "b":
             return None
         if choice == "1":
             picked = browse(f"Select {label} directory")
+            if picked:
+                return picked
+            continue
+        if choice == "3":
+            picked = traverse(None, ask=ask)
             if picked:
                 return picked
             continue
@@ -94,7 +158,7 @@ def prompt_local_directory(label: str, ask=ui.ask, browse=select_local_directory
                 return os.path.abspath(typed)
             ui.warn("That path is not a folder.")
             continue
-        ui.warn("Enter 1, 2, or b.")
+        ui.warn("Enter 1, 2, 3, or b.")
 
 
 def parse_ls_entries(output: str) -> tuple[list[str], int]:
@@ -139,6 +203,30 @@ def _mtp_listing(adb: str, serial: str, current_path: str) -> tuple[list[str], i
         ]
         files = 0
     return dirs, files
+
+
+def _mtp_file_sizes(adb: str, serial: str, folder: str) -> list[tuple[str, int]] | None:
+    """Files directly inside a phone folder with their sizes, or None if the phone can't tell us."""
+    result = run_shell(
+        adb,
+        serial,
+        build_shell_command(
+            "find", folder, "-maxdepth", "1", "-type", "f", "-exec", "stat", "-c", "%s %n", "{}", "+"
+        ),
+    )
+    if result.returncode != 0:
+        return None
+    return parse_stat_sizes(result.stdout or "")
+
+
+def list_child_files(source: Endpoint, rel: str, adb: str | None) -> list[tuple[str, int]]:
+    """Files directly inside a source folder with sizes (empty if unknown)."""
+    if source.kind == "local":
+        path = os.path.join(source.path, *rel.split("/")) if rel else source.path
+        listing = list_local_folder(path)
+        return listing[1] if listing else []
+    folder = join_mtp_path(source.path, rel) if rel else source.path
+    return _mtp_file_sizes(adb or "", source.device or "", folder) or []
 
 
 _mtp_size_cache: dict[tuple[str, str], dict[str, int]] = {}
@@ -186,7 +274,8 @@ def list_phone_directories(adb: str, serial: str, current_path: str) -> list[str
         return None
     dirs, files = listing
     at_root = current_path.rstrip("/") == MTP_ROOT.rstrip("/")
-    ui.folder_listing(current_path, dirs, files, at_root=at_root)
+    sized = _mtp_file_sizes(adb, serial, current_path) if files else None
+    ui.folder_listing(current_path, dirs, files, at_root=at_root, files=sized)
     return dirs
 
 
@@ -436,7 +525,14 @@ def prompt_ignore_folders(source: Endpoint, adb: str | None, ask=ui.ask) -> list
             os.path.join(source.path, *current.split("/")) if source.kind == "local"
             else join_mtp_path(source.path, current)
         )
-        ui.ignore_listing(display, dirs, labels, at_root=not current, dir_sizes=child_folder_sizes(source, current, dirs, adb))
+        ui.ignore_listing(
+            display,
+            dirs,
+            labels,
+            at_root=not current,
+            dir_sizes=child_folder_sizes(source, current, dirs, adb),
+            files=list_child_files(source, current, adb),
+        )
         action, number = parse_ignore_choice(ask("Choice: "))
         if action == "done":
             return prune_ignore_prefixes(list(ignored))
@@ -524,12 +620,21 @@ def confirm_copy(
     ask=ui.ask,
     ignored: list[str] | None = None,
     stats: dict | None = None,
+    space=None,
+    space_unknown: bool = False,
 ) -> str:
-    ui.recap(source, dest, ignored=ignored, stats=stats)
-    ui.menu("Then", [("1", "Start copy"), ("2", "Cancel"), ("b", "Back")])
+    ui.recap(source, dest, ignored=ignored, stats=stats, space=space, space_unknown=space_unknown)
+    blocked = space is not None and not space.ok
+    if blocked:
+        ui.menu("Then", [("2", "Cancel"), ("b", "Back (skip some folders or free up space)")])
+    else:
+        ui.menu("Then", [("1", "Start copy"), ("2", "Cancel"), ("b", "Back")])
     while True:
         answer = ask("Choice: ").strip().lower()
         if answer in ("1", "c", "confirm", "y", "yes"):
+            if blocked:
+                ui.warn("Not enough space on the destination. Go back, skip some folders or free up space.")
+                continue
             return "start"
         if answer in ("2", "n", "no"):
             return "cancel"
@@ -619,11 +724,17 @@ def main() -> None:
         stats = source_job_stats(
             source, adb, ignore_prefixes, dest=dest, dest_prefix=prefix
         )
+        need = int(stats.get("copy_bytes") or 0)
+        space = None
+        if need > 0:
+            space = check_dest_space(dest.kind, dest.path, dest.device, adb, need)
         decision = confirm_copy(
             source,
             wrapped_dest(dest, prefix),
             ignored=ignore_prefixes,
             stats=stats,
+            space=space,
+            space_unknown=need > 0 and space is None,
         )
         if decision == "back":
             continue
