@@ -128,3 +128,34 @@ def test_transfer_dashboard_clear_active_does_not_count_file_done():
     assert dash._active == {}
     assert dash._inflight == {}
     assert dash.done_files == 0
+
+
+def test_file_listing_sorts_largest_first_and_caps(capsys):
+    files = [(f"f{i:02d}.bin", i * 1000) for i in range(1, 21)]
+    ui.file_listing(files, limit=3)
+    out = capsys.readouterr().out
+    assert "20 files here" in out
+    assert out.index("f20.bin") < out.index("f19.bin") < out.index("f18.bin")
+    assert "f17.bin" not in out
+    assert "and 17 more" in out
+
+
+def test_folder_listing_shows_file_sizes_and_falls_back_to_count(capsys):
+    ui.folder_listing("/x/", ["A"], 2, files=[("big.mkv", 5 * 1024**3), ("s.txt", 10)])
+    out = capsys.readouterr().out
+    assert "big.mkv" in out and "5.0 GB" in out
+    ui.folder_listing("/x/", ["A"], 7)
+    assert "7 files here" in capsys.readouterr().out
+
+
+def test_space_summary_texts():
+    from filesync.space import check_space
+
+    GB = 1024**3
+    assert ui.space_summary(None) == ("", True)
+    text, ok = ui.space_summary(None, unknown=True)
+    assert ok is None and "not checked" in text
+    text, ok = ui.space_summary(check_space(50 * GB, 100 * GB, 10 * GB))
+    assert ok is True and "40 GB left after copy" in text
+    text, ok = ui.space_summary(check_space(5 * GB, 100 * GB, 10 * GB))
+    assert ok is False and "6.0 GB too much" in text and "1.0 GB (1%)" in text
