@@ -45,7 +45,14 @@ from filesync.times import (
     write_android_times,
     write_local_times,
 )
-from filesync.tuner import ADJUST_EVERY, AdaptiveLimiter, MIN_COPY_JOBS, copy_jobs_mode, probe_optimal_jobs
+from filesync.tuner import (
+    ADJUST_EVERY,
+    AdaptiveLimiter,
+    MIN_COPY_JOBS,
+    copy_jobs_mode,
+    probe_optimal_jobs,
+    should_probe,
+)
 from filesync.ui import error as ui_error, hint as ui_hint, sync_progress, warn as ui_warn
 
 
@@ -684,12 +691,14 @@ def _benchmark_parallel_batch(
     skip_dest_size_check: bool,
     manifest_writer: ManifestWriter,
     logger,
-    outcomes: list[FileOutcome] | None = None,
+    progress=None,
+    on_outcome: Callable[[FileOutcome], None] | None = None,
 ) -> tuple[int, float, int]:
-    """Copy a batch quietly; return (copied_bytes, elapsed_seconds, failed_count).
+    """Copy a batch and return (copied_bytes, elapsed_seconds, failed_count).
 
-    These are real copies. Pass ``outcomes`` to collect every per-file result so
-    the caller can count them and avoid copying the same files again.
+    These are real copies, so they report to the live dashboard through
+    ``progress``. ``on_outcome`` is called for each finished file so the caller
+    can count it and avoid copying the same file again.
     """
     _ensure_local_dest_dirs(dest, dest_prefix, relpaths)
     started = time.perf_counter()
@@ -709,18 +718,25 @@ def _benchmark_parallel_batch(
             manifest_writer=manifest_writer,
             dest_manifest=manifest_writer.dest_manifest,
             persist_dest_manifest=None,
+            progress=progress,
         )
 
     with ThreadPoolExecutor(max_workers=jobs) as executor:
         futures = [executor.submit(worker, relpath) for relpath in relpaths]
-        for future in as_completed(futures):
-            outcome = future.result()
-            if outcomes is not None:
-                outcomes.append(outcome)
-            if outcome.action == "copied":
-                copied_bytes += outcome.size
-            elif outcome.action == "failed":
-                failed += 1
+        try:
+            for future in as_completed(futures):
+                outcome = future.result()
+                if on_outcome is not None:
+                    on_outcome(outcome)
+                if outcome.action == "copied":
+                    copied_bytes += outcome.size
+                elif outcome.action == "failed":
+                    failed += 1
+        except KeyboardInterrupt:
+            for future in futures:
+                future.cancel()
+            terminate_active_transfers()
+            raise
     return copied_bytes, time.perf_counter() - started, failed
 
 
@@ -913,9 +929,28 @@ def sync_directories(
             if use_parallel:
                 dynamic = auto_tune
                 run_relpaths = relpaths
-                if auto_tune:
+                if auto_tune and should_probe(len(relpaths), int(bytes_to_copy or 0)):
                     ui_hint("Tuning parallel workers…")
-                    probe_outcomes: list[FileOutcome] = []
+                    probed: set[str] = set()
+
+                    def _on_probe_outcome(outcome: FileOutcome) -> None:
+                        # The probe copies real files. Count each one as it finishes
+                        # and leave it out of the main run so it is not sent twice.
+                        # Failed files are retried by the main run.
+                        if outcome.action in ("copied", "skipped"):
+                            _apply_outcome(
+                                outcome,
+                                progress=progress,
+                                counts=counts,
+                                dest=dest,
+                                dest_prefix=dest_prefix,
+                                adb=adb,
+                                first_error=_first_error,
+                                logger=logger,
+                            )
+                            probed.add(outcome.relpath)
+                        else:
+                            progress.clear_active(outcome.relpath)
 
                     def _probe_benchmark(batch: list[str], probe_jobs: int) -> tuple[int, float, int]:
                         return _benchmark_parallel_batch(
@@ -929,29 +964,15 @@ def sync_directories(
                             skip_dest_size_check=skip_dest_size_check,
                             manifest_writer=manifest_writer,
                             logger=logger,
-                            outcomes=probe_outcomes,
+                            progress=progress,
+                            on_outcome=_on_probe_outcome,
                         )
 
                     jobs = probe_optimal_jobs(relpaths, _probe_benchmark)
-                    # The probe copies real files. Count them now and leave them out
-                    # of the main run so they are not transferred a second time.
-                    # Failed probe files stay in the main run to be retried.
-                    probed: set[str] = set()
-                    for outcome in probe_outcomes:
-                        if outcome.action in ("copied", "skipped"):
-                            _apply_outcome(
-                                outcome,
-                                progress=progress,
-                                counts=counts,
-                                dest=dest,
-                                dest_prefix=dest_prefix,
-                                adb=adb,
-                                first_error=_first_error,
-                                logger=logger,
-                            )
-                            probed.add(outcome.relpath)
                     run_relpaths = [relpath for relpath in relpaths if relpath not in probed]
                     ui_hint(f"Using {jobs} parallel workers (auto).")
+                elif auto_tune:
+                    ui_hint(f"Using {jobs} parallel workers (big files, no tuning needed).")
                 elif jobs > 1:
                     ui_hint(f"Copying with {jobs} parallel workers (FILESYNC_JOBS).")
 

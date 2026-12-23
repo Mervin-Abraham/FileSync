@@ -326,6 +326,13 @@ class TransferDashboard:
             self._active[relpath] = max(0, int(size or 0))
         self._refresh()
 
+    def clear_active(self, relpath: str) -> None:
+        """Drop a file from Active transfers without counting it as done (it will be retried)."""
+        with self._lock:
+            self._active.pop(relpath, None)
+            self._inflight.pop(relpath, None)
+        self._refresh()
+
     def update_progress(self, relpath: str, done_bytes: int) -> None:
         """Bytes written so far for a file still in flight (partial-file size)."""
         with self._lock:
