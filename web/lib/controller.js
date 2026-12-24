@@ -84,10 +84,8 @@ const INITIAL = {
   source: null,
   link: {
     url: "",
-    replyCode: "",
     state: "new",
     type: "unknown",
-    blobLength: 0,
     stage: "", // what a person is waiting for, in words
     net: null, // facts about the connection attempt while waiting: see Link.diagnostics()
     waitedSeconds: 0,
@@ -745,7 +743,7 @@ export class AppController {
       run.catch(() => undefined);
       // The invitation (and password, if any) already proved who is on the other end, so there is
       // nothing left to compare by hand.
-      this.job.confirmWords();
+      this.job.confirmReady();
       this.startTimers();
       this.queueRefresh();
     } catch (error) {

@@ -1,7 +1,8 @@
 # Internet transfer between two PCs (Send / Receive) — design
 
-Status: SUPERSEDED by `2026-12-23-browser-transfer-design.md` for the internet transfer. Kept as the
-fallback design if the browser version's validation phase fails. Nothing is built.
+Status: SUPERSEDED, not built. FileSync Web (`2026-12-23-browser-transfer-design.md`, built in `web/`)
+was built instead. This document is kept only as a record of the Python PC-to-PC alternative, which
+remains the fallback if FileSync Web proves unreliable between real networks.
 
 ## Intent
 

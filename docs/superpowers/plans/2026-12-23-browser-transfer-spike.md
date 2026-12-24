@@ -1,5 +1,10 @@
 # Browser Transfer Validation Spike Implementation Plan
 
+> **Status: not carried out.** The validation spike below was skipped and FileSync Web was built
+> directly (see `docs/superpowers/specs/2026-12-23-browser-transfer-design.md`, "Phasing"). The plan
+> also predates the invitation-link design: it uses verification words and a manual reply code, which
+> the app no longer has. Kept as a record only. The real-network measurements it describes are still open.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build a throwaway browser-to-browser transfer (one file, no folders, minimal UI) that can be run between two real computers to decide go or no-go for FileSync Web.

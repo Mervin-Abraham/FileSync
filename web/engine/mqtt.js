@@ -6,7 +6,7 @@ const TYPE = { CONNACK: 0x20, PUBLISH: 0x30, SUBACK: 0x90, PINGRESP: 0xd0 };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export function encodeLength(length) {
+function encodeLength(length) {
   const out = [];
   do {
     let digit = length % 128;
@@ -59,7 +59,7 @@ export function encodePublish(topic, payload, retain) {
   return packet(0x30 | (retain ? 1 : 0), body);
 }
 
-export const PING = Uint8Array.from([0xc0, 0x00]);
+const PING = Uint8Array.from([0xc0, 0x00]);
 
 /** Collects bytes as they arrive and hands back whole packets: { type, flags, body }. */
 export class PacketReader {

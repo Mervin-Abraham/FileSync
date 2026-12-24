@@ -1,5 +1,6 @@
-// A fully static site: `next build` writes plain files to ./out, which GitHub Pages serves.
-// BASE_PATH is set by the deploy workflow (/FileSync on GitHub Pages) and left empty for local use.
+// A fully static site: `next build` writes plain files to ./out, which any static host can serve.
+// BASE_PATH is only needed when the site is served from a sub-path (for example /FileSync on GitHub Pages).
+// Cloudflare and local use serve it at the root, so it stays empty.
 const basePath = process.env.BASE_PATH ?? "";
 
 export default {

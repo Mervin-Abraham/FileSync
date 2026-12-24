@@ -6,7 +6,7 @@ import { useAppState } from "@/lib/use-app";
 const SEND = ["Choose", "Invite", "Send", "Done"];
 const RECEIVE = ["Connect", "Review", "Receive", "Done"];
 const WAITING = new Set([
-  "words",
+  "handshake",
   "idle",
   "waiting-plan",
   "waiting",

@@ -1,12 +1,6 @@
 "use client";
 
-import {
-  ClipboardPaste,
-  FileUp,
-  FolderOpen,
-  Link2,
-  Loader2,
-} from "lucide-react";
+import { FileUp, FolderOpen, Link2, Loader2 } from "lucide-react";
 import { useState } from "react";
 import { ConnectNet } from "@/components/connect-net";
 import { CopyField } from "@/components/copy-field";
@@ -241,8 +235,9 @@ export function LinkStep() {
           <li>They will be asked for the password you chose.</li>
         )}
         <li>
-          Anyone with this link can receive the files, so send it only to the
-          person you mean.
+          {withPassword
+            ? "Only someone with both the link and the password can receive the files. Send the password a different way from the link."
+            : "No password is set, so whoever opens this link first receives the files. For anything private, go back and ask for a password, and send it a different way from the link."}
         </li>
         <li>
           The part after the # sign never leaves your browser. It is the key

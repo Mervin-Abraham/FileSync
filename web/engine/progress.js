@@ -15,9 +15,9 @@ export const STATUS = {
   SKIPPED: 6,
   FAILED: 7,
 };
-export const STATUS_COUNT = 8;
+const STATUS_COUNT = 8;
 
-export const PIECE = { PENDING: 0, IN_FLIGHT: 1, VERIFIED: 2 };
+const PIECE = { PENDING: 0, IN_FLIGHT: 1, VERIFIED: 2 };
 
 export class Progress {
   /**

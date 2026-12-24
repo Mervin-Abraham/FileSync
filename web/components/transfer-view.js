@@ -21,7 +21,7 @@ export function TransferView() {
   if (phase === "finished") return <FinishedPanel />;
   if (phase === "stopped" || phase === "failed" || phase === "refused")
     return <EndPanel kind={phase} />;
-  if (phase === "words" || phase === "idle") {
+  if (phase === "handshake" || phase === "idle") {
     return (
       <WaitingPanel
         text={{

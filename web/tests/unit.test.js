@@ -17,8 +17,6 @@ import {
   encodeSubscribe,
   PacketReader,
 } from "../engine/mqtt";
-import { fingerprintOf, verificationWords } from "../engine/sas";
-import { WORDS } from "../engine/words";
 import { Control } from "../engine/control";
 import {
   ChannelClosedError,
@@ -60,7 +58,7 @@ describe("framing", () => {
   });
 });
 
-describe("link and reply code", () => {
+describe("encoded connection details", () => {
   const offer = { type: "offer", sdp: SDP("AA:BB") };
   it("round trips an offer with its secret and an answer without one", async () => {
     const secret = Uint8Array.from({ length: 16 }, (_, i) => i);
@@ -85,42 +83,6 @@ describe("link and reply code", () => {
     await expect(decodeSignal(await make())).rejects.toThrow(
       new SignalError("Code is damaged or cut short"),
     );
-  });
-});
-
-describe("verification words", () => {
-  it("has 256 distinct words and no word starts another", () => {
-    expect(new Set(WORDS).size).toBe(256);
-    for (const a of WORDS)
-      for (const b of WORDS) if (a !== b) expect(b.startsWith(a)).toBe(false);
-  });
-  const secret = new Uint8Array(16).fill(9);
-  it("is the same on both sides and has 8 words", async () => {
-    const one = await verificationWords(SDP("AA"), SDP("BB"), secret);
-    expect(one).toHaveLength(8);
-    expect(await verificationWords(SDP("AA"), SDP("BB"), secret)).toEqual(one);
-  });
-  it("changes if a fingerprint, the secret, or the order changes", async () => {
-    const base = (await verificationWords(SDP("AA"), SDP("BB"), secret)).join(
-      " ",
-    );
-    expect(
-      (await verificationWords(SDP("AC"), SDP("BB"), secret)).join(" "),
-    ).not.toBe(base);
-    expect(
-      (await verificationWords(SDP("AA"), SDP("BC"), secret)).join(" "),
-    ).not.toBe(base);
-    expect(
-      (await verificationWords(SDP("AA"), SDP("BB"), new Uint8Array(16))).join(
-        " ",
-      ),
-    ).not.toBe(base);
-    expect(
-      (await verificationWords(SDP("BB"), SDP("AA"), secret)).join(" "),
-    ).not.toBe(base);
-  });
-  it("needs a fingerprint", () => {
-    expect(() => fingerprintOf("v=0\r\n")).toThrow("no fingerprint");
   });
 });
 

@@ -96,19 +96,13 @@ export function planDestinationPaths(paths, rules) {
       return;
     }
     if (files.has(key(path)) || folders.has(key(path))) {
-      const slash = path.lastIndexOf("/");
-      const dir = path.slice(0, slash + 1);
-      const name = path.slice(slash + 1);
-      const dot = name.lastIndexOf(".");
-      const stem = dot > 0 ? name.slice(0, dot) : name;
-      const ext = dot > 0 ? name.slice(dot) : "";
       let n = 2;
       while (
-        files.has(key(`${dir}${stem} (${n})${ext}`)) ||
-        folders.has(key(`${dir}${stem} (${n})${ext}`))
+        files.has(key(withSuffix(path, n))) ||
+        folders.has(key(withSuffix(path, n)))
       )
         n++;
-      path = `${dir}${stem} (${n})${ext}`;
+      path = withSuffix(path, n);
       notes.push("name already used, renamed");
     }
     files.add(key(path));
@@ -138,4 +132,14 @@ export function comparePaths(a, b) {
     return c !== 0 ? c : pa[i] < pb[i] ? -1 : 1;
   }
   return pa.length - pb.length;
+}
+
+/** `dir/name.ext` becomes `dir/name (suffix).ext`. */
+export function withSuffix(path, suffix) {
+  const slash = path.lastIndexOf("/");
+  const name = path.slice(slash + 1);
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  return `${path.slice(0, slash + 1)}${stem} (${suffix})${ext}`;
 }

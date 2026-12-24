@@ -62,9 +62,7 @@ export const MAX_NAME_BYTES = 255;
 // downloaded, so they are limited to small transfers.
 export const LITE_MAX_TOTAL_BYTES = 2 * GIB;
 export const LITE_MAX_FILE_BYTES = 2 * GIB;
-export const VERIFY_WORD_COUNT = 8;
 export const LINK_SECRET_BYTES = 16;
-export const DEFAULT_OVERWRITE = "rename";
 export const SETTINGS_KEY = "filesync-web/settings";
 
 // The relay: public MQTT brokers (over secure WebSocket) used as a mailbox for the encrypted connection

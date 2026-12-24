@@ -1,8 +1,11 @@
 name: Web
 
-# FileSync Web (the browser app in web/): tested on every pull request, published to GitHub Pages
-# when a change to it lands on main. Pages must be set to "GitHub Actions" as its source
-# (repository Settings, Pages, Build and deployment).
+# FileSync Web (the browser app in web/): tested and built on every pull request, with a dry run of the
+# Cloudflare deploy to check its configuration. A change that lands on main is published to Cloudflare once
+# the repository variable CLOUDFLARE_DEPLOY is set to "true" and the two secrets below exist:
+#   CLOUDFLARE_API_TOKEN   an API token allowed to edit Workers
+#   CLOUDFLARE_ACCOUNT_ID  the Cloudflare account that owns the site
+# Until then the workflow only tests and builds, and the site is published by hand with `npm run deploy`.
 
 on:
   push:
@@ -21,12 +24,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Test and build
+  web:
+    name: Test, build and publish
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
+    env:
+      CF_SEND_TELEMETRY: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,26 +41,12 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm test
-      # The site lives at /FileSync/ on GitHub Pages, so every link has to start with that.
       - run: npm run build
+      # Checks the publish settings and what would be uploaded, without credentials and without uploading.
+      - run: npx --yes cf@1 deploy ./out --dry-run
+      - name: Publish to Cloudflare
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.CLOUDFLARE_DEPLOY == 'true'
+        run: npx --yes cf@1 deploy ./out
         env:
-          BASE_PATH: /${{ github.event.repository.name }}
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: web/out
-
-  deploy:
-    name: Publish to GitHub Pages
-    needs: build
-    # Pull requests are only built and tested. Nothing is published from them.
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

@@ -22,7 +22,7 @@ function sourceFromFile(path, file, extra = {}) {
  * Turn a list of {path, file} into the sender's sorted file list, using the folder's FileSync
  * manifest for original dates when it has one. Files named like the manifest are not sent.
  */
-export async function buildSourceList(items, { root }) {
+async function buildSourceList(items, { root }) {
   let manifest = null;
   const manifestItem = items.find((i) => i.path === MANIFEST_NAME);
   if (manifestItem) manifest = parseManifest(await manifestItem.file.text());

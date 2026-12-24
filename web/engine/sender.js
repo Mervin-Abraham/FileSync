@@ -61,7 +61,7 @@ export class SenderJob {
     this.onChange = onChange;
     this.planId = randomId();
     this.progress = new Progress(files);
-    this.phase = "idle"; // idle, words, waiting, sending, idle-sent, finished, stopped, failed, lost
+    this.phase = "idle"; // idle, handshake, waiting, sending, idle-sent, finished, stopped, failed, lost
     this.error = null;
     this.peer = null;
     this.localPaused = false;
@@ -71,7 +71,7 @@ export class SenderJob {
     this.fileAttempts = new Map();
     this.run = null;
     this.pauseWaiters = [];
-    this.wordsConfirmed = false;
+    this.readyConfirmed = false;
   }
 
   get paused() {
@@ -83,9 +83,9 @@ export class SenderJob {
     this.onChange();
   }
 
-  /** The user says the verification words match. */
-  confirmWords() {
-    this.wordsConfirmed = true;
+  /** This side is ready to start. Called once the connection is open; the plan goes out when both sides have said so. */
+  confirmReady() {
+    this.readyConfirmed = true;
     const run = this.run;
     if (!run) return;
     run.control.send({ t: "confirm" }).catch(() => undefined);
@@ -122,7 +122,7 @@ export class SenderJob {
    */
   attach(conn) {
     this.detach();
-    this.wordsConfirmed = false;
+    this.readyConfirmed = false;
     this.error = null;
     const control = new Control(conn.control);
     const run = {
@@ -153,7 +153,7 @@ export class SenderJob {
     outcome.catch(() => undefined);
     this.progress.dropInFlight();
     this.progress.log("Connected");
-    this.setPhase("words");
+    this.setPhase("handshake");
 
     const lost = () => this.loseRun(run);
     control.onClose = lost;
@@ -248,6 +248,13 @@ export class SenderJob {
     run.reject(new ConnectionLostError());
   }
 
+  /** Give up on one file: mark it, log why, and tell the receiver. */
+  failFile(run, file, reason) {
+    this.progress.setStatus(file, STATUS.FAILED, reason);
+    this.progress.log(`${this.files[file].path}: ${reason}`, "error");
+    run.control.send({ t: "file-failed", file, reason }).catch(() => undefined);
+  }
+
   failRun(run, error) {
     if (run.dead) return;
     run.dead = true;
@@ -277,7 +284,7 @@ export class SenderJob {
   // ---- plan ----
 
   maybeStartPlan(run) {
-    if (run.dead || run.planSent || !this.wordsConfirmed || !run.peerConfirmed)
+    if (run.dead || run.planSent || !this.readyConfirmed || !run.peerConfirmed)
       return;
     run.planSent = true;
     this.setPhase("waiting");
@@ -571,12 +578,11 @@ export class SenderJob {
         run.unacked.delete(key);
         run.unackedBytes -= bytes;
       }
-      const reason = `piece ${piece} failed verification ${MAX_PIECE_ATTEMPTS} times`;
-      this.progress.setStatus(file, STATUS.FAILED, reason);
-      this.progress.log(`${this.files[file].path}: ${reason}`, "error");
-      run.control
-        .send({ t: "file-failed", file, reason })
-        .catch(() => undefined);
+      this.failFile(
+        run,
+        file,
+        `piece ${piece} failed verification ${MAX_PIECE_ATTEMPTS} times`,
+      );
       this.wakeWindow(run);
     } else {
       run.resend.push({ file, piece });
@@ -610,12 +616,11 @@ export class SenderJob {
     }
     this.progress.resetFile(file);
     if (attempts > MAX_FILE_ATTEMPTS) {
-      const reason = `the whole-file check failed ${MAX_FILE_ATTEMPTS} times`;
-      this.progress.setStatus(file, STATUS.FAILED, reason);
-      this.progress.log(`${this.files[file].path}: ${reason}`, "error");
-      run.control
-        .send({ t: "file-failed", file, reason })
-        .catch(() => undefined);
+      this.failFile(
+        run,
+        file,
+        `the whole-file check failed ${MAX_FILE_ATTEMPTS} times`,
+      );
     } else {
       this.progress.log(
         `${this.files[file].path}: the whole-file check failed, sending the file again`,

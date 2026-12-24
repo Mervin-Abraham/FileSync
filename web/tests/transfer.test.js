@@ -35,15 +35,15 @@ function jobs({
   return { sender, receiver, dest, files };
 }
 
-/** Connect, confirm the words on both sides, wait for the receiver's review. */
+/** Connect, say both sides are ready, wait for the receiver's review. */
 async function connect(s, r) {
   const [a, b] = connPair();
   const sp = s.attach(a);
   const rp = r.attach(b);
   sp.catch(() => undefined);
   rp.catch(() => undefined);
-  s.confirmWords();
-  r.confirmWords();
+  s.confirmReady();
+  r.confirmReady();
   return { a, b, sp, rp };
 }
 
@@ -143,11 +143,11 @@ describe("a whole transfer", () => {
     const [a, b] = connPair();
     j.sender.attach(a).catch(() => undefined);
     j.receiver.attach(b).catch(() => undefined);
-    j.sender.confirmWords();
+    j.sender.confirmReady();
     await new Promise((r) => setTimeout(r, 50));
     expect(a.data.every((c) => c.sent.length === 0)).toBe(true);
-    expect(j.receiver.phase).toBe("words");
-    j.receiver.confirmWords();
+    expect(j.receiver.phase).toBe("handshake");
+    j.receiver.confirmReady();
     await waitFor(() => j.receiver.phase === "review");
     await new Promise((r) => setTimeout(r, 50));
     expect(a.data.every((c) => c.sent.length === 0)).toBe(true);
@@ -176,8 +176,8 @@ describe("integrity", () => {
     });
     j.sender.attach(a).catch(() => undefined);
     j.receiver.attach(b).catch(() => undefined);
-    j.sender.confirmWords();
-    j.receiver.confirmWords();
+    j.sender.confirmReady();
+    j.receiver.confirmReady();
     await waitFor(() => j.receiver.phase === "review");
     await j.receiver.accept({ dest: j.dest });
     await finished(j);
@@ -212,8 +212,8 @@ describe("integrity", () => {
     });
     j.sender.attach(a).catch(() => undefined);
     j.receiver.attach(b).catch(() => undefined);
-    j.sender.confirmWords();
-    j.receiver.confirmWords();
+    j.sender.confirmReady();
+    j.receiver.confirmReady();
     await waitFor(() => j.receiver.phase === "review");
     await j.receiver.accept({ dest: j.dest });
     await finished(j);
@@ -389,8 +389,8 @@ describe("pause, stop and recovery", () => {
     const [a, b] = connPair();
     j.sender.attach(a).catch(() => undefined);
     j.receiver.attach(b).catch(() => undefined);
-    j.sender.confirmWords();
-    j.receiver.confirmWords();
+    j.sender.confirmReady();
+    j.receiver.confirmReady();
     await waitFor(() => j.receiver.phase === "review");
     j.receiver.setPaused(true);
     await waitFor(() => j.sender.peerPaused);
@@ -408,8 +408,8 @@ describe("pause, stop and recovery", () => {
     const [a, b] = connPair();
     j.sender.attach(a).catch(() => undefined);
     j.receiver.attach(b).catch(() => undefined);
-    j.sender.confirmWords();
-    j.receiver.confirmWords();
+    j.sender.confirmReady();
+    j.receiver.confirmReady();
     await waitFor(() => j.receiver.phase === "review");
     await j.receiver.accept({ dest: j.dest });
     await waitFor(() => j.receiver.progress.bytesVerified > 0);
@@ -431,8 +431,8 @@ describe("pause, stop and recovery", () => {
     const first = j.sender.attach(a);
     first.catch(() => undefined);
     j.receiver.attach(b).catch(() => undefined);
-    j.sender.confirmWords();
-    j.receiver.confirmWords();
+    j.sender.confirmReady();
+    j.receiver.confirmReady();
     await waitFor(() => j.receiver.phase === "review");
     await j.receiver.accept({ dest: j.dest });
     await waitFor(() => j.receiver.progress.bytesVerified >= 12 * MIB);
@@ -450,8 +450,8 @@ describe("pause, stop and recovery", () => {
       );
     j.sender.attach(a2).catch(() => undefined);
     j.receiver.attach(b2).catch(() => undefined);
-    j.sender.confirmWords();
-    j.receiver.confirmWords();
+    j.sender.confirmReady();
+    j.receiver.confirmReady();
     await finished(j);
     same(j.dest, "Backup/big.bin", await files[0].read(0, files[0].size));
     expect(bytesSecondRun()).toBeLessThan(40 * MIB - verifiedBefore + 2 * MIB);

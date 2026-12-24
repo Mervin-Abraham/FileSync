@@ -3,8 +3,9 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const OUT = new URL("../out", import.meta.url).pathname;
+const OUT = fileURLToPath(new URL("../out", import.meta.url));
 
 function* files(dir) {
   for (const name of readdirSync(dir).sort()) {
@@ -17,7 +18,7 @@ function* files(dir) {
 const lines = [];
 for (const path of files(OUT)) {
   lines.push(
-    `${createHash("sha256").update(readFileSync(path)).digest("hex")}  ${relative(OUT, path)}`,
+    `${createHash("sha256").update(readFileSync(path)).digest("hex")}  ${relative(OUT, path).replaceAll("\\", "/")}`,
   );
 }
 writeFileSync(join(OUT, "SHA256SUMS.txt"), `${lines.join("\n")}\n`);

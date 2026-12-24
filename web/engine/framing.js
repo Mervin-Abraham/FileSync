@@ -1,7 +1,7 @@
 // Binary frames on the data channels: kind (1 byte), file (4), piece (4), offset (4), payload.
 // All numbers are big-endian.
 export const KIND = { DATA: 1, END: 2 };
-export const HEADER_BYTES = 13;
+const HEADER_BYTES = 13;
 export function encodeFrame(kind, file, piece, offset, payload) {
   const out = new ArrayBuffer(HEADER_BYTES + payload.byteLength);
   const view = new DataView(out);

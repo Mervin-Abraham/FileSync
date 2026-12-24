@@ -12,7 +12,6 @@ import {
   STUN_URLS,
 } from "./config";
 import { decodeSignal, encodeSignal, SignalError } from "./signal";
-import { verificationWords } from "./sas";
 
 function newPeerConnection() {
   return new RTCPeerConnection({ iceServers: [{ urls: STUN_URLS }] });
@@ -75,7 +74,7 @@ function allOpen(channels) {
 }
 
 /** What the browser says about the path the data takes: "direct" or "relayed" (unknown until open). */
-export async function connectionType(pc) {
+async function connectionType(pc) {
   try {
     const stats = await pc.getStats();
     let pairId = null;
@@ -164,10 +163,6 @@ class Link {
   async opened() {
     await allOpen([this.channels.control, ...this.channels.data]);
     this.setState("open");
-  }
-
-  words() {
-    return verificationWords(this.offerSdp, this.answerSdp, this.secret);
   }
 
   type() {

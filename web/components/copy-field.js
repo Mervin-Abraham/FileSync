@@ -8,10 +8,15 @@ import {
   QrCode as QrIcon,
   Share2,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
-import { QrCode } from "@/components/qr-code";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+
+// The QR library is only fetched when someone asks for the code.
+const QrCode = dynamic(() => import("./qr-code").then((m) => m.QrCode), {
+  ssr: false,
+});
 
 export function CopyField({ label, value, qrLabel, share }) {
   const [copied, setCopied] = useState(false);

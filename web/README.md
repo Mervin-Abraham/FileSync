@@ -2,9 +2,11 @@
 
 Send a whole phone backup (or any folder, up to hundreds of GB) from one browser to another, anywhere in the
 world. The files go **straight between the two browsers**, encrypted. No server stores or sees them, and the
-site itself is just static files, so it can be hosted for free on GitHub Pages.
+site itself is just static files, so it can be hosted for free (Cloudflare, GitHub Pages or any static host).
 
-This is separate from the Python command-line tool in the rest of this repository.
+This is separate from the Python command-line tool in the rest of this repository. The design, including
+what it defends against and what it does not, is in
+[`docs/superpowers/specs/2026-12-23-browser-transfer-design.md`](../docs/superpowers/specs/2026-12-23-browser-transfer-design.md).
 
 ## How it works for two people
 
@@ -25,6 +27,11 @@ Chrome and Edge can save straight into a folder you choose. Other browsers save 
 - **Files:** sent over a WebRTC connection between the two browsers (DTLS encryption). Every 4 MiB piece is
   checked with SHA-256 and sent again if it does not match, and each file gets a whole-file check at the end.
 - **The link:** it carries only a random secret after the `#`. Browsers never send that part to any server.
+- **Who can receive:** whoever opens the link first. There is no spoken check and the sender cannot tell
+  who answered, so treat the link like a key: send it only to the person you mean. For anything private,
+  ask for a **password** when you create the link and send it by a different route from the link (say, the
+  link in a chat and the password on a phone call). Without the password, a link that leaks is enough to
+  take the transfer. A wrong password is refused.
 - **Meeting up:** to let two browsers find each other, the sender leaves its connection details on public
   message relays (MQTT over WebSocket), encrypted with a key made from the link secret and the optional
   password. The relays can see both IP addresses and the encrypted blobs, but not the files or the details.
@@ -45,7 +52,7 @@ Needs Node.js 20.9 or newer.
 cd web
 npm install
 npm run dev        # http://localhost:3000
-npm test           # unit and transfer tests (vitest)
+npm test           # unit, transfer and controller tests (vitest)
 npm run build      # static site in web/out, with the CSP added and SHA256SUMS.txt written
 ```
 
@@ -60,23 +67,45 @@ into the sender's own tab is ignored on purpose, so a running transfer is never 
 | `lib/` | The controller that connects the engine to the screens, plus small helpers. |
 | `components/` | The screens (React, shadcn/ui, Tailwind). |
 | `scripts/` | Post-build steps: add the CSP, write `SHA256SUMS.txt`. |
-| `tests/` | Unit tests and in-memory transfer tests. |
+| `tests/` | Unit tests, in-memory transfer tests (sender against receiver), and controller tests (browser history, reconnect helpers). |
 
 The code is plain JavaScript (no TypeScript) on Next.js 16 and React 19, built as a static export.
 
 ## Publishing
 
-`.github/workflows/web.yml` tests and builds on every pull request that touches `web/`, and publishes to
-GitHub Pages when such a change lands on `main`. One-time setup: in the repository settings, under Pages,
-set the source to **GitHub Actions**. The site is then served at `https://<owner>.github.io/FileSync/`.
+The site is plain static files, so any host works. It is set up for **Cloudflare**, where serving static files is
+free and unlimited (per Cloudflare's documentation; the site is about 30 files, far under the 20,000-file and
+25 MiB-per-file limits) and the host can send real response headers.
 
-The build reads `BASE_PATH` (the workflow sets it to `/FileSync`). Leave it unset for local use or for a
-custom domain at the root. Any static host works: run `npm run build` and upload `web/out`. The host must serve
-HTTPS, because browsers only allow the folder picker and secure random numbers there.
+**Publish by hand** (first time, or whenever you like):
+
+```bash
+cd web
+npx --yes cf@1 auth login     # opens a browser to approve access; once per machine
+npm run deploy                # builds, then uploads web/out
+```
+
+`cf` prints the address, a free `*.workers.dev` one by default. `cloudflare.config.ts` holds the site's name and
+its 404 behaviour. To use your own domain, add it in the Cloudflare dashboard.
+
+**Publish automatically:** `.github/workflows/web.yml` tests and builds every pull request and dry-runs the
+deploy. To make a change that lands on `main` go live by itself, add the repository secrets
+`CLOUDFLARE_API_TOKEN` (a token that may edit Workers) and `CLOUDFLARE_ACCOUNT_ID`, then set the repository
+variable `CLOUDFLARE_DEPLOY` to `true`. Until then the workflow only tests and builds.
+
+**What the host adds:** the build writes `out/_headers`, which Cloudflare turns into real headers: the same
+Content-Security-Policy as the page's meta tag plus `frame-ancestors 'none'` (so the page cannot be framed),
+`nosniff`, no referrer, no camera or microphone, and one-year caching for the hashed files. Hosts that ignore
+`_headers` still get the meta-tag policy.
+
+**Another host:** run `npm run build` and upload `web/out`. It must be served over HTTPS, because browsers only
+allow the folder picker and secure random numbers there. If it is served from a sub-path (GitHub Pages at
+`/FileSync/`), set `BASE_PATH=/FileSync` for the build.
 
 ## Limits
 
 - Keep both pages open. Closing the sender's page ends the invitation.
 - Nothing is saved from a phone's apps, messages or contacts: this moves ordinary files only.
-- It has been tested with two browser profiles on one machine, including drops and reconnects. Test it
-  between two real networks before relying on it for something irreplaceable.
+- It has been tested with two browser profiles on one machine through the real public relays, including
+  forced drops and reconnects, but not yet between two real networks. Test it that way before relying on it
+  for something irreplaceable.

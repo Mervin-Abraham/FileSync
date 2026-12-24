@@ -35,7 +35,7 @@ import {
   parseManifest,
   recordFromMs,
 } from "./manifest";
-import { planDestinationPaths, sanitizePath } from "./paths";
+import { planDestinationPaths, sanitizePath, withSuffix } from "./paths";
 import { Progress, STATUS } from "./progress";
 import { ConnectionLostError } from "./sender";
 
@@ -49,12 +49,12 @@ export class ReceiverJob {
     this.rules = rules;
     this.tier = tier;
     this.onChange = onChange;
-    this.phase = "idle"; // idle, words, waiting-plan, review, scanning, receiving, idle-review, finished, stopped, failed, lost, refused
+    this.phase = "idle"; // idle, handshake, waiting-plan, review, scanning, receiving, idle-review, finished, stopped, failed, lost, refused
     this.error = null;
     this.peer = null;
     this.localPaused = false;
     this.peerPaused = false;
-    this.wordsConfirmed = false;
+    this.readyConfirmed = false;
     this.incoming = null; // the plan being received
     this.review = null; // what the user is asked to confirm
     this.plan = null; // the accepted plan
@@ -82,10 +82,11 @@ export class ReceiverJob {
     this.onChange();
   }
 
-  confirmWords() {
-    this.wordsConfirmed = true;
+  /** This side is ready to start. Called once the connection is open. */
+  confirmReady() {
+    this.readyConfirmed = true;
     this.run?.control.send({ t: "confirm" }).catch(() => undefined);
-    if (this.phase === "words") this.setPhase("waiting-plan");
+    if (this.phase === "handshake") this.setPhase("waiting-plan");
   }
 
   setPaused(paused) {
@@ -110,7 +111,7 @@ export class ReceiverJob {
 
   attach(conn) {
     this.detach();
-    this.wordsConfirmed = false;
+    this.readyConfirmed = false;
     this.error = null;
     const control = new Control(conn.control);
     const run = {
@@ -134,7 +135,7 @@ export class ReceiverJob {
     });
     outcome.catch(() => undefined);
     this.progress?.log("Connected");
-    this.setPhase("words");
+    this.setPhase("handshake");
 
     const lost = () => this.loseRun(run);
     control.onClose = lost;
@@ -437,19 +438,13 @@ export class ReceiverJob {
         } else if (existing === entry.size) {
           progress.setStatus(i, STATUS.PRESENT, "already there, not verified");
         } else if (existing !== null && this.overwrite === "rename") {
-          const slash = path.lastIndexOf("/");
-          const dir = path.slice(0, slash + 1);
-          const name = path.slice(slash + 1);
-          const dot = name.lastIndexOf(".");
-          const stem = dot > 0 ? name.slice(0, dot) : name;
-          const ext = dot > 0 ? name.slice(dot) : "";
           let n = 2;
-          let candidate = `${dir}${stem} (received ${n})${ext}`;
+          let candidate = withSuffix(path, `received ${n}`);
           while (
             taken.has(candidate) ||
             (await this.dest.size(candidate)) !== null
           ) {
-            candidate = `${dir}${stem} (received ${++n})${ext}`;
+            candidate = withSuffix(path, `received ${++n}`);
           }
           taken.add(candidate);
           this.finals[i] = candidate;
@@ -457,7 +452,7 @@ export class ReceiverJob {
           progress.setStatus(
             i,
             STATUS.WAITING,
-            `a different file with this name exists, saving as ${candidate.slice(slash + 1)}`,
+            `a different file with this name exists, saving as ${candidate.slice(candidate.lastIndexOf("/") + 1)}`,
           );
         }
         if (run.dead) return;

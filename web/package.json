@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build && node scripts/inject-csp.mjs && node scripts/hash-release.mjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "deploy": "npm run build && npx --yes cf@1 deploy ./out",
+    "staging": "npm run build && npx --yes cf@1 previews deploy ./out"
   },
   "dependencies": {
     "@fontsource-variable/hanken-grotesk": "5.3.1",
@@ -26,7 +28,6 @@
     "tw-animate-css": "1.5.0"
   },
   "devDependencies": {
-    "@playwright/test": "1.66.1",
     "vitest": "5.1.2"
   },
   "type": "module"
