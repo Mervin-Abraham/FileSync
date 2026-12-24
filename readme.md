@@ -9,6 +9,9 @@ The usual job is a two-step phone move:
 
 You run the same program both times. It is not a full phone clone.
 
+> **Want to send files over the internet instead of a cable?** [`web/`](web/README.md) is FileSync Web: a
+> browser-to-browser transfer app for whole phone backups, hosted as a free static site (Cloudflare).
+
 ---
 
 ## What it copies (and what it does not)

@@ -1,0 +1,53 @@
+name: Web
+
+# FileSync Web (the browser app in web/): tested and built on every pull request, with a dry run of the
+# Cloudflare deploy to check its configuration. Work goes feature branch -> staging -> main, so pull requests
+# into staging are tested too. A change that lands on main is published to Cloudflare once
+# the repository variable CLOUDFLARE_DEPLOY is set to "true" and the two secrets below exist:
+#   CLOUDFLARE_API_TOKEN   an API token allowed to edit Workers
+#   CLOUDFLARE_ACCOUNT_ID  the Cloudflare account that owns the site
+# Until then the workflow only tests and builds, and the site is published by hand with `npm run deploy`.
+
+on:
+  push:
+    branches: ["main", "staging"]
+    paths: ["web/**", ".github/workflows/web.yml"]
+  pull_request:
+    branches: ["main", "staging"]
+    paths: ["web/**", ".github/workflows/web.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Test, build and publish
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    env:
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      # Checks the publish settings and what would be uploaded, without credentials and without uploading.
+      - run: npx --yes cf@1 deploy ./out --dry-run
+      - name: Publish to Cloudflare
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.CLOUDFLARE_DEPLOY == 'true'
+        run: npx --yes cf@1 deploy ./out
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
