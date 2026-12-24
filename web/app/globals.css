@@ -1,0 +1,173 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+  FileSync Web theme.
+  Fog and slate, with one harbour blue for progress and a gorse-yellow tag that is only ever used
+  for the words two people read aloud. Moss means checked, madder means something needs attention.
+*/
+:root {
+  --radius: 0.5rem;
+  --background: #e8edef;
+  --foreground: #1d2b33;
+  --card: #f8fafa;
+  --card-foreground: #1d2b33;
+  --popover: #f8fafa;
+  --popover-foreground: #1d2b33;
+  --primary: #0f6d8c;
+  --primary-foreground: #f4fbfd;
+  --secondary: #dbe4e8;
+  --secondary-foreground: #1d2b33;
+  --muted: #dbe4e8;
+  --muted-foreground: #53656f;
+  --accent: #d3e1e7;
+  --accent-foreground: #1d2b33;
+  --destructive: #b4443a;
+  --border: #c5d1d7;
+  --input: #b3c1c9;
+  --ring: #0f6d8c;
+  --tag: #e8c547;
+  --tag-foreground: #2b2410;
+  --verified: #3e7d5a;
+  --attention: #b4443a;
+  --inflight: #d9a62b;
+  --pending: #cdd8de;
+}
+
+/* Dark: a warm graphite, not a tinted slate. Cards sit clearly above the page; the blue is soft so it never glares. */
+.dark {
+  color-scheme: dark;
+  --background: #151413;
+  --foreground: #efece6;
+  --card: #201f1d;
+  --card-foreground: #efece6;
+  --popover: #272624;
+  --popover-foreground: #efece6;
+  --primary: #8cc4e2;
+  --primary-foreground: #0e1a21;
+  --secondary: #2c2a28;
+  --secondary-foreground: #efece6;
+  --muted: #2c2a28;
+  --muted-foreground: #a8a299;
+  --accent: #35332f;
+  --accent-foreground: #efece6;
+  --destructive: #ee8f83;
+  --border: #38352f;
+  --input: #4a4640;
+  --ring: #8cc4e2;
+  --tag: #e8c547;
+  --tag-foreground: #2b2410;
+  --verified: #88c9a1;
+  --attention: #ee8f83;
+  --inflight: #e8c547;
+  --pending: #2f2d2a;
+}
+
+@theme inline {
+  --font-sans: "Hanken Grotesk Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-serif:
+    "Newsreader Variable", "Iowan Old Style", "Palatino Linotype", Georgia,
+    serif;
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 2px);
+  --radius-xl: calc(var(--radius) + 6px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-tag: var(--tag);
+  --color-tag-foreground: var(--tag-foreground);
+  --color-verified: var(--verified);
+  --color-attention: var(--attention);
+  --color-inflight: var(--inflight);
+  --color-pending: var(--pending);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-feature-settings:
+      "tnum" 1,
+      "cv11" 1;
+    line-height: 1.5;
+  }
+  h1,
+  h2,
+  h3 {
+    @apply font-serif;
+    letter-spacing: -0.01em;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+/* A raised sheet: the one container style, used sparingly, with a larger radius for the big ones. */
+@utility surface {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow:
+    0 1px 2px rgb(20 40 50 / 0.05),
+    0 14px 30px -20px rgb(20 40 50 / 0.3);
+}
+
+/* The tag the verification words are printed on: a luggage tag with a punched hole. */
+.tag-shape {
+  background: var(--tag);
+  color: var(--tag-foreground);
+  clip-path: polygon(28px 0, 100% 0, 100% 100%, 28px 100%, 0 50%);
+  padding-left: 2.75rem;
+}
+.tag-shape::before {
+  content: "";
+  position: absolute;
+  left: 22px;
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  margin-top: -5.5px;
+  border-radius: 9999px;
+  background: var(--background);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.dark .surface {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.04),
+    0 18px 36px -22px rgb(0 0 0 / 0.7);
+}

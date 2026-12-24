@@ -1,0 +1,975 @@
+// The one object the screens talk to. It owns the connection, the transfer job, and the settings,
+// and publishes a plain state object a few times a second. Screens never touch the network or files.
+
+import {
+  APP_VERSION,
+  CONNECT_TIMEOUT_S,
+  SETTINGS_KEY,
+  SNAPSHOT_INTERVAL_MS,
+} from "@/engine/config";
+import { detectCapabilities } from "@/engine/capabilities";
+import {
+  DownloadDestination,
+  FolderDestination,
+  fromDrop,
+  fromFileList,
+  pickFolder,
+} from "@/engine/fs";
+import { ReceiverJob } from "@/engine/receiver";
+import { SenderJob } from "@/engine/sender";
+import { ReceiverLink, SenderLink } from "@/engine/session";
+import {
+  buildInvite,
+  deriveKey,
+  open,
+  parseInvite,
+  roomTopics,
+  seal,
+} from "@/engine/invite";
+import { Mailbox } from "@/engine/mailbox";
+import { WakeLock } from "@/engine/wakelock";
+
+const DEFAULT_SETTINGS = { theme: "light", overwrite: "rename" };
+
+// How long a receiver looks for the sender's invitation on the relay before saying it cannot be found.
+const OFFER_WAIT_MS = 15_000;
+// While waiting for the other side to come back, the sender posts a fresh offer this often, because an old one goes stale.
+const REOFFER_MS = 120_000;
+
+const ACTIVE_PHASES = new Set([
+  "receiving",
+  "sending",
+  "idle-sent",
+  "idle-review",
+  "scanning",
+  "waiting",
+  "review",
+]);
+
+function loadSettings() {
+  try {
+    return {
+      ...DEFAULT_SETTINGS,
+      ...JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}"),
+    };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+// How deep each screen is. The browser history gets one entry per level, so the Back button and
+// swipe-back walk up the same steps as the Back button on the page.
+const STEP_LEVEL = {
+  home: 0,
+  pick: 1,
+  join: 1,
+  ready: 2,
+  password: 2,
+  link: 3,
+  connecting: 3,
+  noconnect: 3,
+  transfer: 4,
+};
+
+const INITIAL = {
+  ready: false,
+  caps: null,
+  settings: DEFAULT_SETTINGS,
+  role: null, // "send" | "receive"
+  notice: "", // a message shown above any screen, until dismissed
+  leaving: false, // asking whether to leave a screen that has something running
+  step: "home", // home, pick, ready, link, connecting, join, password, transfer, noconnect
+  busy: false,
+  error: "",
+  source: null,
+  link: {
+    url: "",
+    replyCode: "",
+    state: "new",
+    type: "unknown",
+    blobLength: 0,
+    stage: "", // what a person is waiting for, in words
+    net: null, // facts about the connection attempt while waiting: see Link.diagnostics()
+    waitedSeconds: 0,
+  },
+  job: null,
+  wake: "not requested",
+};
+
+export class AppController {
+  constructor() {
+    this.state = INITIAL;
+    this.listeners = new Set();
+    this.job = null;
+    this.link = null;
+    this.timer = null;
+    this.netTimer = null;
+    this.mailbox = null;
+    this.relayTopics = null;
+    this.session = null; // what both sides keep so a dropped connection can be rebuilt through the same link
+    this.resumeId = 0;
+    this.resumeRunning = false;
+    this.invite = null;
+    this.password = "";
+    this.refreshQueued = false;
+    this.wake = new WakeLock();
+    this.samples = [];
+    this.sampleTimer = null;
+    this.events = [];
+    this.linkGeneration = 0;
+    this.level = 0; // the history entry we are on
+    this.syncing = false; // a history jump we made ourselves is under way
+    this.popping = false; // the person used the browser's Back button
+  }
+
+  subscribe = (listener) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getState = () => this.state;
+
+  set(patch) {
+    this.state = { ...this.state, ...patch };
+    if ("step" in patch) this.syncHistory();
+    this.listeners.forEach((l) => l());
+  }
+
+  // ---- browser history ----
+
+  /** Keep the browser history in step with the screen: going deeper adds entries, going up removes them. */
+  syncHistory() {
+    if (this.popping || typeof window === "undefined") return;
+    const target = STEP_LEVEL[this.state.step] ?? 0;
+    const from = this.level;
+    if (target === from) return;
+    this.level = target;
+    const url = window.location.pathname + window.location.search;
+    if (target > from) {
+      for (let at = from + 1; at <= target; at += 1)
+        history.pushState({ fs: at }, "", url);
+    } else {
+      this.jumpHistory(target - from);
+    }
+  }
+
+  /** Move the history ourselves without treating the resulting event as the person pressing Back. */
+  jumpHistory(by) {
+    this.syncing = true;
+    setTimeout(() => {
+      this.syncing = false;
+    }, 1000);
+    history.go(by);
+  }
+
+  /** The person pressed the browser's Back or Forward button. */
+  onPopState(event) {
+    if (this.syncing) {
+      this.syncing = false;
+      return;
+    }
+    const entry = event.state?.fs ?? 0;
+    if (entry >= this.level) {
+      // Forward into an entry that no longer matches the screen: keep the screen, fix the entry.
+      history.replaceState(
+        { ...history.state, fs: this.level },
+        "",
+        window.location.pathname + window.location.search,
+      );
+      return;
+    }
+    if (this.state.step === "transfer" && this.isBusy()) {
+      // Do not drop a running transfer: undo the move and ask first.
+      this.jumpHistory(this.level - entry);
+      this.set({ leaving: true });
+      return;
+    }
+    this.popping = true;
+    try {
+      for (
+        let guard = 0;
+        (STEP_LEVEL[this.state.step] ?? 0) > entry && guard < 6;
+        guard += 1
+      )
+        this.back();
+    } finally {
+      this.popping = false;
+    }
+    // The entry we landed on and the screen we ended up on may differ (some screens skip a level).
+    this.level = entry;
+    this.syncHistory();
+    this.listeners.forEach((l) => l());
+  }
+
+  askLeave() {
+    this.set({ leaving: true });
+  }
+
+  cancelLeave() {
+    this.set({ leaving: false });
+  }
+
+  // ---- start up ----
+
+  init() {
+    if (this.state.ready) return;
+    const caps = detectCapabilities(window);
+    const settings = loadSettings();
+    this.set({ ready: true, caps, settings });
+    window.addEventListener("popstate", (event) => this.onPopState(event));
+    window.addEventListener("beforeunload", (event) => {
+      if (this.job && ACTIVE_PHASES.has(this.job.phase)) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
+    this.openLinkFromAddress();
+    // A link opened in a tab that is already showing this page only changes the part after the #.
+    window.addEventListener("hashchange", () => this.openLinkFromAddress());
+  }
+
+  /** If the address carries a transfer link, start receiving from it and clear it from the address bar. */
+  openLinkFromAddress() {
+    if (!window.location.hash.startsWith("#r=")) return;
+    const url = window.location.href;
+    // Keep whatever the history entry already holds: Next.js stores its own keys there, and an entry
+    // without them makes the browser reload the whole page when you go back to it.
+    history.replaceState(
+      history.state,
+      "",
+      window.location.pathname + window.location.search,
+    );
+    // Never throw away a running send or an open connection because a link was pasted into this tab.
+    const sending =
+      this.state.role === "send" &&
+      this.job?.progress?.counts &&
+      this.state.step !== "home";
+    if (sending || (this.state.step !== "home" && this.isBusy())) {
+      this.set({
+        notice:
+          "This tab is already in use, so the link you pasted was ignored. Open that link in a different tab or browser, on the computer that should receive the files.",
+      });
+      return;
+    }
+    this.teardown();
+    this.set({
+      ...INITIAL,
+      ready: true,
+      caps: this.state.caps,
+      settings: this.state.settings,
+    });
+    this.startReceive();
+    void this.join(url);
+  }
+
+  dismissNotice() {
+    this.set({ notice: "" });
+  }
+
+  updateSettings(patch) {
+    const settings = { ...this.state.settings, ...patch };
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch {
+      /* private mode: settings just last for this visit */
+    }
+    this.set({ settings });
+  }
+
+  fail(error) {
+    this.set({ error: error?.message ?? String(error), busy: false });
+  }
+
+  clearError() {
+    if (this.state.error) this.set({ error: "" });
+  }
+
+  // ---- choosing a side ----
+
+  startSend() {
+    this.set({ role: "send", step: "pick", error: "" });
+  }
+
+  startReceive() {
+    this.job = new ReceiverJob({
+      rules: this.state.caps.rules,
+      tier: this.state.caps.tier,
+      onChange: () => this.queueRefresh(),
+    });
+    this.set({ role: "receive", step: "join", error: "" });
+  }
+
+  /** True while leaving would throw away something: an open connection or a transfer in progress. */
+  isBusy() {
+    const { step } = this.state;
+    if (["link", "connecting", "password"].includes(step)) return true;
+    const phase = this.job?.phase;
+    return (
+      step === "transfer" &&
+      Boolean(phase) &&
+      !["finished", "stopped", "failed", "refused"].includes(phase)
+    );
+  }
+
+  /** One step back, closing whatever the later step had opened. */
+  back() {
+    const { step, role } = this.state;
+    const lost = this.job?.phase === "lost";
+    if (step === "pick" || step === "join") {
+      if (lost) this.set({ step: "transfer", error: "" });
+      else this.home();
+    } else if (step === "ready") this.set({ step: "pick", error: "" });
+    else if (step === "link" || step === "connecting") {
+      this.stopNetWatch();
+      this.closeRelay();
+      this.link?.close();
+      this.link = null;
+      this.set({
+        step: role === "receive" ? "join" : lost ? "transfer" : "ready",
+        error: "",
+        link: INITIAL.link,
+      });
+    } else if (step === "password") this.set({ step: "join", error: "" });
+    else if (step === "noconnect") {
+      this.stopNetWatch();
+      this.closeRelay();
+      this.link?.close();
+      this.link = null;
+      this.set({
+        step: role === "receive" ? "join" : "ready",
+        error: "",
+        link: INITIAL.link,
+      });
+    } else if (role) this.home();
+  }
+
+  home() {
+    this.teardown();
+    this.set({
+      ...INITIAL,
+      ready: true,
+      caps: this.state.caps,
+      settings: this.state.settings,
+    });
+  }
+
+  teardown() {
+    this.cancelResume();
+    this.closeRelay();
+    this.downloads?.dispose();
+    this.downloads = null;
+    this.link?.close();
+    this.job?.detach?.();
+    this.link = null;
+    this.job = null;
+    clearInterval(this.timer);
+    clearInterval(this.sampleTimer);
+    this.stopNetWatch();
+    this.timer = null;
+    this.sampleTimer = null;
+    void this.wake.stop();
+    this.samples = [];
+  }
+
+  // ---- sender ----
+
+  /** Resolves to "fallback" when the browser's folder picker is blocked or broken, so the page can try the other way. */
+  async chooseFolder() {
+    this.clearError();
+    let handle;
+    try {
+      handle = await pickFolder();
+    } catch (error) {
+      if (error?.name === "AbortError") return "cancelled";
+      return "fallback";
+    }
+    try {
+      this.useSource(handle);
+    } catch (error) {
+      this.fail(error);
+    }
+    return "ok";
+  }
+
+  /** `folder` is true when the files came from the folder chooser, which must give paths inside a folder. */
+  async chooseFiles(fileList, { folder = false } = {}) {
+    this.clearError();
+    try {
+      const source = await fromFileList(fileList);
+      if (folder && !source.root) {
+        throw new Error(
+          "This browser only let you pick files, not a folder. Drag the folder onto the box instead, or open this page in Chrome or Edge.",
+        );
+      }
+      this.useSource(source);
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+
+  async dropped(dataTransfer) {
+    this.clearError();
+    try {
+      this.useSource(await fromDrop(dataTransfer));
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+
+  useSource({ files, root, hadManifest }) {
+    if (!files.length) {
+      this.fail(new Error("Nothing to send: that folder has no files in it."));
+      return;
+    }
+    this.job = new SenderJob({
+      files,
+      root,
+      tier: this.state.caps.tier,
+      onChange: () => this.queueRefresh(),
+    });
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    this.set({
+      step: "ready",
+      source: { root, fileCount: files.length, totalBytes, hadManifest },
+    });
+  }
+
+  /** Sender: make the invitation. The password, if any, stays in this browser and is mixed into the key. */
+  async createLink(password = this.password ?? "") {
+    this.password = password;
+    this.set({ busy: true, error: "" });
+    try {
+      this.closeRelay();
+      this.link?.close();
+      const link = new SenderLink();
+      const generation = ++this.linkGeneration;
+      this.link = link;
+      link.subscribe((state) => this.onLinkState(link, generation, state));
+      const blob = await link.createOffer();
+      const [key, topics] = await Promise.all([
+        deriveKey(link.secret, password),
+        roomTopics(link.secret),
+      ]);
+      const mailbox = new Mailbox();
+      this.mailbox = mailbox;
+      this.relayTopics = topics;
+      this.session = {
+        secret: link.secret,
+        key,
+        topics,
+        lastOffer: null,
+        lastAnswer: null,
+      };
+      await mailbox.post(topics.offer, await seal(key, "offer", blob));
+      if (this.link !== link) return; // the person went back meanwhile
+      mailbox.listen(topics.answer, async (sealed) => {
+        if (this.link !== link || this.state.step !== "link") return;
+        try {
+          const answer = await open(key, "answer", sealed);
+          this.session.lastAnswer = sealed;
+          await this.submitReply(answer);
+        } catch {
+          /* not made with this link's key: ignore it */
+        }
+      });
+      this.set({
+        busy: false,
+        step: "link",
+        link: {
+          ...INITIAL.link,
+          url: buildInvite(
+            window.location.origin + window.location.pathname,
+            link.secret,
+            Boolean(password),
+          ),
+          state: link.state,
+        },
+      });
+    } catch (error) {
+      this.closeRelay();
+      this.set({ busy: false, step: "ready", error: error.message });
+    }
+  }
+
+  /** Sender: the receiver's answer arrived through the relay. */
+  async submitReply(answer) {
+    const link = this.link;
+    if (!link) return;
+    this.set({ busy: true, error: "" });
+    try {
+      this.set({
+        step: "connecting",
+        link: { ...this.state.link, stage: "They opened it. Connecting…" },
+      });
+      this.startNetWatch(link); // count the waiting from now
+      await link.acceptReply(answer);
+      this.set({ busy: false });
+    } catch (error) {
+      // If this attempt was already given up or replaced, its late error is not news.
+      if (this.link !== link) return;
+      this.set({ step: "link", busy: false, error: error.message });
+    }
+  }
+
+  // ---- receiver ----
+
+  /** Receiver: `text` is the invitation link. A link with a password asks for it first. */
+  async join(text) {
+    this.set({ busy: true, error: "" });
+    let invite;
+    try {
+      invite = parseInvite(text.trim());
+    } catch (error) {
+      this.set({ busy: false, step: "join", error: error.message });
+      return;
+    }
+    if (invite.hasPassword) {
+      this.invite = invite;
+      this.set({ busy: false, step: "password", error: "" });
+      return;
+    }
+    await this.beginJoin(invite, "");
+  }
+
+  async submitPassword(password) {
+    if (this.invite) await this.beginJoin(this.invite, password);
+  }
+
+  async beginJoin(invite, password) {
+    this.set({
+      busy: true,
+      error: "",
+      step: "connecting",
+      link: { ...INITIAL.link, stage: "Looking for the sender's invitation…" },
+    });
+    let wrongPassword = false;
+    try {
+      this.closeRelay();
+      this.link?.close();
+      const link = new ReceiverLink();
+      const generation = ++this.linkGeneration;
+      this.link = link;
+      link.subscribe((state) => this.onLinkState(link, generation, state));
+      const [key, topics] = await Promise.all([
+        deriveKey(invite.secret, password),
+        roomTopics(invite.secret),
+      ]);
+      const mailbox = new Mailbox();
+      this.mailbox = mailbox;
+      this.relayTopics = topics;
+      const sealedOffer = await this.firstMessage(
+        mailbox,
+        topics.offer,
+        OFFER_WAIT_MS,
+      );
+      this.session = {
+        secret: invite.secret,
+        key,
+        topics,
+        lastOffer: sealedOffer,
+        lastAnswer: null,
+      };
+      if (this.link !== link) return;
+      let blob;
+      try {
+        blob = await open(key, "offer", sealedOffer);
+      } catch {
+        wrongPassword = invite.hasPassword;
+        throw new Error(
+          invite.hasPassword
+            ? "That password is not right. Try again."
+            : "This invitation could not be read. Ask for a new link.",
+        );
+      }
+      this.set({
+        link: {
+          ...this.state.link,
+          stage: "Found it. Connecting to the sender…",
+        },
+      });
+      const answer = await link.acceptOffer(blob);
+      if (!link.secret.every((byte, i) => byte === invite.secret[i]))
+        throw new Error(
+          "This invitation does not match its link. Ask for a new link.",
+        );
+      await mailbox.post(topics.answer, await seal(key, "answer", answer));
+      this.startNetWatch(link);
+      this.set({ busy: false });
+    } catch (error) {
+      if (this.state.step !== "connecting") return; // already given up or left
+      this.closeRelay();
+      this.link?.close();
+      this.link = null;
+      this.set({
+        busy: false,
+        step: wrongPassword ? "password" : "join",
+        error: error.message,
+      });
+    }
+  }
+
+  /** Resolves with the first message in `topic` that `accept` allows, or rejects with a plain explanation if none comes in time (`timeoutMs` null waits for ever). */
+  firstMessage(mailbox, topic, timeoutMs, accept = () => true) {
+    return new Promise((resolve, reject) => {
+      let stop = () => {};
+      let timer = null;
+      const fail = (error) => {
+        clearTimeout(timer);
+        stop();
+        reject(error);
+      };
+      if (timeoutMs !== null)
+        timer = setTimeout(
+          () =>
+            fail(
+              new Error(
+                "Could not find that invitation. The link may have expired, or the sender closed their page. Ask them for a new link.",
+              ),
+            ),
+          timeoutMs,
+        );
+      stop = mailbox.listen(topic, (text) => {
+        if (!accept(text)) return;
+        clearTimeout(timer);
+        stop();
+        resolve(text);
+      });
+      mailbox.connected(timeoutMs ?? 30_000).catch(fail);
+    });
+  }
+
+  /** Remove what was left on the relay and stop using it. */
+  closeRelay() {
+    const mailbox = this.mailbox;
+    if (!mailbox) return;
+    this.mailbox = null;
+    if (this.relayTopics && this.state.role === "send") {
+      mailbox.clear(this.relayTopics.offer);
+      mailbox.clear(this.relayTopics.answer);
+    }
+    this.relayTopics = null;
+    setTimeout(() => mailbox.close(), 1500); // give the removals time to go out
+  }
+
+  /** The receiver chose to save, with a folder (Chrome, Edge) or as downloads (other browsers). */
+  async acceptTransfer() {
+    const job = this.job;
+    try {
+      const dest = this.state.caps.canPickFolder
+        ? await FolderDestination.pick()
+        : new DownloadDestination();
+      if (dest instanceof DownloadDestination) {
+        dest.onSaved = () => this.queueRefresh();
+        this.downloads = dest;
+      }
+      this.set({ error: "" });
+      this.destName = dest.name;
+      await job.accept({ dest, overwrite: this.state.settings.overwrite });
+    } catch (error) {
+      if (error?.name !== "AbortError") this.fail(error);
+    }
+  }
+
+  async verifyPresent() {
+    this.job.verifyPresent();
+  }
+
+  finishNow() {
+    void this.job.finish();
+  }
+
+  // ---- shared ----
+
+  onLinkState(link, generation, state) {
+    if (generation !== this.linkGeneration || link !== this.link) return;
+    this.set({ link: { ...this.state.link, state } });
+    if (state === "open") {
+      this.stopNetWatch();
+      this.closeRelay();
+      void this.afterOpen(link);
+    } else if (
+      state === "lost" &&
+      ["link", "connecting"].includes(this.state.step)
+    ) {
+      this.giveUpConnecting(link);
+    }
+  }
+
+  /** The two browsers never reached each other. Say so, with what this browser found out. */
+  giveUpConnecting(link) {
+    const net = link.diagnostics();
+    this.stopNetWatch();
+    this.closeRelay();
+    link.close();
+    this.link = null;
+    this.set({
+      step: "noconnect",
+      busy: false,
+      link: { ...this.state.link, net },
+    });
+  }
+
+  /** While the two browsers are finding each other, keep the facts on screen fresh and note how long it takes. */
+  startNetWatch(link) {
+    this.stopNetWatch();
+    const started = Date.now();
+    this.netTimer = setInterval(() => {
+      if (this.link !== link) return;
+      const waitedSeconds = Math.floor((Date.now() - started) / 1000);
+      // Some failures never make the browser say "failed" (for example when it finds no addresses at all),
+      // so the sender stops waiting after a fixed time.
+      if (
+        this.state.step === "connecting" &&
+        waitedSeconds >= CONNECT_TIMEOUT_S
+      )
+        return this.giveUpConnecting(link);
+      this.set({
+        link: { ...this.state.link, net: link.diagnostics(), waitedSeconds },
+      });
+    }, 1000);
+  }
+
+  stopNetWatch() {
+    clearInterval(this.netTimer);
+    this.netTimer = null;
+  }
+
+  async afterOpen(link) {
+    try {
+      const type = await link.type();
+      this.set({
+        step: "transfer",
+        link: { ...this.state.link, type, state: "open" },
+      });
+      const run = this.job.attach(link.conn);
+      run.catch(() => undefined);
+      // The invitation (and password, if any) already proved who is on the other end, so there is
+      // nothing left to compare by hand.
+      this.job.confirmWords();
+      this.startTimers();
+      this.queueRefresh();
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+
+  setPaused(paused) {
+    this.job.setPaused(paused);
+  }
+
+  stopTransfer() {
+    this.cancelResume();
+    this.job.stop();
+  }
+
+  // ---- coming back after a lost connection ----
+
+  setStage(stage) {
+    this.set({ link: { ...this.state.link, stage } });
+  }
+
+  /** Resolves true once the link is open, false if it fails or `ms` pass first. */
+  waitOpen(link, ms) {
+    return new Promise((resolve) => {
+      if (link.state === "open") return resolve(true);
+      let unsubscribe = () => {};
+      const finish = (value) => {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(false), ms);
+      unsubscribe = link.subscribe((state) => {
+        if (state === "open") finish(true);
+        else if (state === "lost" || state === "closed") finish(false);
+      });
+    });
+  }
+
+  /**
+   * The connection dropped. Both pages rebuild it through the same invitation, with nobody sending anything:
+   * the sender leaves a fresh offer, the receiver picks it up. It keeps trying until it works or the person gives up.
+   */
+  async resumeConnection() {
+    if (this.resumeRunning || !this.session) return;
+    this.resumeRunning = true;
+    const id = ++this.resumeId;
+    try {
+      while (this.resumeId === id && this.job?.phase === "lost") {
+        const opened =
+          this.state.role === "send"
+            ? await this.resumeAsSender(id)
+            : await this.resumeAsReceiver(id);
+        if (opened) return;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    } catch {
+      /* the next loss starts it again */
+    } finally {
+      if (this.resumeId === id) this.resumeRunning = false;
+    }
+  }
+
+  cancelResume() {
+    this.resumeId += 1;
+    this.resumeRunning = false;
+  }
+
+  /** Try again right away instead of waiting. */
+  retryNow() {
+    this.cancelResume();
+    this.closeRelay();
+    this.link?.close();
+    this.link = null;
+    void this.resumeConnection();
+  }
+
+  async resumeAsSender(id) {
+    const s = this.session;
+    this.closeRelay();
+    this.link?.close();
+    const link = new SenderLink();
+    const generation = ++this.linkGeneration;
+    this.link = link;
+    link.subscribe((state) => this.onLinkState(link, generation, state));
+    this.setStage("Waiting for them to come back. The same link still works.");
+    const blob = await link.createOffer(s.secret);
+    const mailbox = new Mailbox();
+    this.mailbox = mailbox;
+    this.relayTopics = s.topics;
+    await mailbox.post(s.topics.offer, await seal(s.key, "offer", blob));
+    let sealed;
+    try {
+      sealed = await this.firstMessage(
+        mailbox,
+        s.topics.answer,
+        REOFFER_MS,
+        (t) => t !== s.lastAnswer,
+      );
+    } catch {
+      return false; // nobody yet: post a fresh offer
+    }
+    if (this.resumeId !== id) return false;
+    s.lastAnswer = sealed;
+    this.setStage("They are back. Reconnecting…");
+    void link
+      .acceptReply(await open(s.key, "answer", sealed))
+      .catch(() => undefined);
+    return this.waitOpen(link, CONNECT_TIMEOUT_S * 1000);
+  }
+
+  async resumeAsReceiver(id) {
+    const s = this.session;
+    this.closeRelay();
+    this.link?.close();
+    const link = new ReceiverLink();
+    const generation = ++this.linkGeneration;
+    this.link = link;
+    link.subscribe((state) => this.onLinkState(link, generation, state));
+    this.setStage(
+      "Waiting for the sender to reconnect. You do not need to do anything.",
+    );
+    const mailbox = new Mailbox();
+    this.mailbox = mailbox;
+    this.relayTopics = s.topics;
+    const sealed = await this.firstMessage(
+      mailbox,
+      s.topics.offer,
+      null,
+      (t) => t !== s.lastOffer,
+    );
+    if (this.resumeId !== id) return false;
+    s.lastOffer = sealed;
+    this.setStage("The sender is back. Reconnecting…");
+    const answer = await link.acceptOffer(await open(s.key, "offer", sealed));
+    if (!link.secret.every((byte, i) => byte === s.secret[i])) return false;
+    await mailbox.post(s.topics.answer, await seal(s.key, "answer", answer));
+    return this.waitOpen(link, CONNECT_TIMEOUT_S * 1000);
+  }
+
+  // ---- publishing state ----
+
+  startTimers() {
+    if (this.timer) return;
+    this.timer = setInterval(() => this.refresh(), SNAPSHOT_INTERVAL_MS);
+    this.sampleTimer = setInterval(() => this.sample(), 1000);
+  }
+
+  queueRefresh() {
+    if (this.refreshQueued) return;
+    this.refreshQueued = true;
+    setTimeout(() => {
+      this.refreshQueued = false;
+      this.refresh();
+    }, 0);
+  }
+
+  refresh() {
+    const job = this.job;
+    if (!job) return;
+    const p = job.progress;
+    const snapshot = p?.snapshot();
+    this.set({
+      wake: this.wake.result,
+      job: {
+        phase: job.phase,
+        paused: job.paused,
+        localPaused: job.localPaused,
+        peerPaused: job.peerPaused,
+        error: job.error?.message ?? "",
+        review: job.review ?? null,
+        peer: job.peer,
+        presentCount: job.presentCount ?? 0,
+        verifying: Boolean(job.verifying),
+        destName: this.destName ?? "",
+        downloads: this.downloads?.saved ?? [],
+        snapshot,
+        progress: p,
+        version: p?.version ?? 0,
+      },
+    });
+    const phase = job.phase;
+    if (phase === "lost") void this.resumeConnection();
+    if (phase === "receiving" || phase === "sending") void this.wake.start();
+    else if (["finished", "stopped", "failed", "refused"].includes(phase))
+      void this.wake.stop();
+  }
+
+  // ---- diagnostics: what a real long transfer needs measured ----
+
+  sample() {
+    const job = this.job;
+    if (!job?.progress) return;
+    const channels = this.link
+      ? [this.link.channels.control, ...this.link.channels.data]
+      : [];
+    this.samples.push({
+      t: Date.now(),
+      bytesDone: job.progress.bytesVerified,
+      speed: Math.round(job.progress.rate.bytesPerSecond(Date.now())),
+      buffered: channels.reduce((sum, c) => sum + (c.bufferedAmount ?? 0), 0),
+      channels: channels.map((c) => c.readyState),
+      visibility: document.visibilityState,
+      phase: job.phase,
+    });
+    if (this.samples.length > 14_400) this.samples.shift();
+  }
+
+  diagnostics() {
+    return JSON.stringify(
+      {
+        app: APP_VERSION,
+        exportedAt: new Date().toISOString(),
+        userAgent: navigator.userAgent,
+        capabilities: this.state.caps,
+        connection: this.state.link.type,
+        wakeLock: this.wake.result,
+        phase: this.job?.phase,
+        events: this.job?.progress?.events ?? [],
+        samples: this.samples,
+      },
+      null,
+      2,
+    );
+  }
+}
