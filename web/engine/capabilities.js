@@ -1,7 +1,9 @@
 // What this browser can do, decided when the page opens.
-//   full  - Chrome or Edge on a computer: send folders, receive straight into a chosen folder
-//   basic - other computer browsers: send folders and files, receive one file at a time as downloads
-//   phone - phones and tablets: send files picked by hand, receive small transfers only
+//   full  - can receive any size: streams each file to the downloads folder (service worker), or saves into a chosen folder
+//   basic - other computer browsers: send folders and files, receive small transfers as downloads held in memory
+//   phone - phones and tablets without streaming: send files picked by hand, receive small transfers only
+
+import { canStream } from "./stream-download";
 
 export function detectCapabilities(win = globalThis) {
   const nav = win.navigator ?? {};
@@ -23,12 +25,14 @@ export function detectCapabilities(win = globalThis) {
   const compression = typeof win.CompressionStream === "function";
   const windows = /Windows/i.test(nav.platform ?? "") || /Windows/i.test(ua);
   const mac = /Mac/i.test(nav.platform ?? "") && !mobile;
+  const streaming = canStream(win, framed);
   let tier = "basic";
-  if (mobile) tier = "phone";
-  else if (canPickFolder) tier = "full";
+  if (streaming || canPickFolder) tier = "full";
+  else if (mobile) tier = "phone";
   return {
     tier,
     canPickFolder,
+    canStream: streaming,
     webRtc,
     compression,
     framed,
@@ -41,9 +45,9 @@ export function detectCapabilities(win = globalThis) {
 }
 
 export const TIER_TEXT = {
-  full: "Your browser can save straight into a folder, so you can receive a whole backup.",
+  full: "Your browser saves received files straight to your downloads as they arrive, so a transfer of any size works.",
   basic:
-    "Your browser can send folders, but it can only receive small transfers as downloads. Use Chrome or Edge on a computer to receive a large backup.",
+    "Your browser can send folders, but it can only receive small transfers. Use Chrome, Edge or Firefox on a computer to receive a large transfer.",
   phone:
-    "A phone browser can send files you pick, and receive only small transfers. For a whole backup, use a computer.",
+    "This phone browser can send files you pick, and receive only small transfers. For a large transfer, use a computer.",
 };

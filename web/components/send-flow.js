@@ -34,7 +34,7 @@ export function PickStep() {
     <StepFrame
       back
       title="Choose what to send"
-      intro="Pick a folder, such as a phone backup, or just a few files. They are read from your computer; nothing is uploaded anywhere."
+      intro="Pick a folder, or just a few files. They are read from your computer; nothing is uploaded anywhere."
     >
       <div
         onDragOver={(e) => {
@@ -120,8 +120,8 @@ export function PickStep() {
       <ErrorNote message={error} />
       {caps.mobile && (
         <p className="text-muted-foreground text-sm">
-          Phones can send files you pick by hand. To send a whole phone backup,
-          first copy it to a computer with FileSync, then send it from there.
+          Phones can send files you pick by hand. To send a whole folder, first
+          copy it to a computer, then send it from there.
         </p>
       )}
     </StepFrame>

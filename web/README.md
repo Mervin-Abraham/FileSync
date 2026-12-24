@@ -1,6 +1,6 @@
 # FileSync Web
 
-Send a whole phone backup (or any folder, up to hundreds of GB) from one browser to another, anywhere in the
+File transfer on the web: send files or a whole folder (up to hundreds of GB) from one browser to another, anywhere in the
 world. The files go **straight between the two browsers**, encrypted. No server stores or sees them, and the
 site itself is just static files, so it can be hosted for free (Cloudflare, GitHub Pages or any static host).
 
@@ -20,7 +20,12 @@ what it defends against and what it does not, is in
 Both pages must stay open while it runs. If the connection drops, both pages reconnect by themselves through
 the same link and carry on from where they stopped. Original file dates are kept in a small manifest.
 
-Chrome and Edge can save straight into a folder you choose. Other browsers save finished files as downloads.
+**How files are saved.** By default each file goes to the browser's downloads while it is still arriving, through a small
+service worker (`public/sw.js`): any size, nothing held in memory, no permission to edit files, and folders become part of
+the file name (`DCIM - Camera - IMG_1.jpg`). The browser may ask once to allow several downloads. Chrome and Edge also offer
+**Save into a folder**, which keeps the folder structure and lets an interrupted transfer carry on later, but asks
+permission to edit files. A browser with no service worker support holds small transfers (up to 2 GiB) in memory with a
+Save link per file.
 
 ## What is private, and what is not
 
@@ -67,6 +72,7 @@ into the sender's own tab is ignored on purpose, so a running transfer is never 
 | `lib/`        | The controller that connects the engine to the screens, plus small helpers.                                                                             |
 | `components/` | The screens (React, shadcn/ui, Tailwind).                                                                                                               |
 | `scripts/`    | Post-build steps: add the CSP, write `SHA256SUMS.txt`.                                                                                                  |
+| `public/`     | `sw.js` (streams files to downloads) and `robots.txt`.                                                                                                  |
 | `tests/`      | Unit tests, in-memory transfer tests (sender against receiver), and controller tests (browser history, reconnect helpers).                              |
 
 The code is plain JavaScript (no TypeScript) on Next.js 16 and React 19, built as a static export.

@@ -43,7 +43,7 @@ export function ReviewPanel() {
     <StepFrame
       wide
       title="Review before saving"
-      intro="Nothing has been written yet. Check this is what you expect, then choose where it goes."
+      intro="Nothing has been written yet. Check this is what you expect, then start."
     >
       <div className="grid gap-6 lg:grid-cols-[1.05fr_1fr]">
         <section className="surface space-y-4 p-6">
@@ -118,7 +118,9 @@ export function ReviewPanel() {
         </section>
 
         <section className="surface space-y-5 p-6">
-          <h2 className="text-xl font-medium">Where it goes</h2>
+          <h2 className="text-xl font-medium">
+            {caps.canStream ? "How it is saved" : "Where it goes"}
+          </h2>
           <p className="flex items-start gap-2.5 text-sm">
             <HardDrive
               className="text-muted-foreground mt-0.5 shrink-0"
@@ -126,41 +128,54 @@ export function ReviewPanel() {
               aria-hidden
             />
             <span>
-              Your browser cannot see how much space is free. Make sure the
-              drive you choose has at least{" "}
-              <strong>{formatBytes(review.totalBytes)}</strong> available.
+              Your browser cannot see how much space is free. Make sure your
+              device has at least{" "}
+              <strong>{formatBytes(review.totalBytes)}</strong> free.
             </span>
           </p>
-          <label className="flex items-start gap-3 text-sm">
-            <Switch
-              checked={settings.overwrite === "overwrite"}
-              onCheckedChange={(on) =>
-                app.updateSettings({ overwrite: on ? "overwrite" : "rename" })
-              }
-              className="mt-0.5"
-            />
-            <span>
-              Replace files that have the same name but a different size.
-              <span className="text-muted-foreground block">
-                Off by default: those files are kept and the new copy is saved
-                next to them.
+          {caps.canStream && (
+            <p className="text-muted-foreground max-w-prose text-sm">
+              Each file goes straight to your downloads as it arrives, with
+              folders turned into the file name. Nothing is held in memory and
+              the page needs no access to your files. Your browser may ask once
+              to allow several downloads: choose Allow.
+            </p>
+          )}
+          {caps.canPickFolder && (
+            <label className="flex items-start gap-3 text-sm">
+              <Switch
+                checked={settings.overwrite === "overwrite"}
+                onCheckedChange={(on) =>
+                  app.updateSettings({ overwrite: on ? "overwrite" : "rename" })
+                }
+                className="mt-0.5"
+              />
+              <span>
+                When saving into a folder, replace files that have the same name
+                but a different size.
+                <span className="text-muted-foreground block">
+                  Off by default: those files are kept and the new copy is saved
+                  next to them.
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+          )}
           <ErrorNote message={error} />
           <div className="flex flex-wrap gap-3">
             <Button size="lg" onClick={() => void app.acceptTransfer()}>
-              {caps.canPickFolder
-                ? "Choose a folder and start"
-                : "Start, saving as downloads"}
+              {caps.canStream
+                ? "Start"
+                : caps.canPickFolder
+                  ? "Choose a folder and start"
+                  : "Start, saving as downloads"}
             </Button>
-            {caps.canPickFolder && (
+            {caps.canStream && caps.canPickFolder && (
               <Button
                 size="lg"
                 variant="outline"
-                onClick={() => void app.acceptTransfer({ asDownloads: true })}
+                onClick={() => void app.acceptTransfer({ mode: "folder" })}
               >
-                Save files one by one
+                Save into a folder instead
               </Button>
             )}
             <Button
@@ -171,20 +186,20 @@ export function ReviewPanel() {
               Decline
             </Button>
           </div>
-          {caps.canPickFolder && (
+          {caps.canStream && caps.canPickFolder && (
             <p className="text-muted-foreground max-w-prose text-sm">
-              Save wherever you like. Chrome and Edge themselves refuse a few
-              places (Downloads, Desktop, Documents and system folders) and say
-              so. If that happens, pick another folder, or save the files one by
-              one and your browser puts each where you choose.
+              A folder keeps your folder structure and lets an interrupted
+              transfer carry on later. Chrome and Edge then ask permission to
+              edit files in it, and refuse a few places themselves (Downloads,
+              Desktop, Documents and system folders).
             </p>
           )}
-          {!caps.canPickFolder && (
+          {!caps.canStream && !caps.canPickFolder && (
             <p className="text-muted-foreground text-sm">
-              This browser cannot save into a folder, so each finished file is
-              listed on the next screen for you to save one by one. Folder
-              structure cannot be kept; use Chrome or Edge on a computer to
-              receive a whole backup.
+              This browser can only hold small transfers in memory, so each
+              finished file is listed on the next screen for you to save one by
+              one. Folder structure cannot be kept; use Chrome, Edge or Firefox
+              on a computer to receive a large transfer.
             </p>
           )}
         </section>

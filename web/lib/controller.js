@@ -18,6 +18,7 @@ import {
 } from "@/engine/fs";
 import { BAD_KEY, SenderHub } from "@/engine/hub";
 import { localPlace } from "@/engine/places";
+import { StreamDestination } from "@/engine/stream-download";
 import { ReceiverJob } from "@/engine/receiver";
 import { ReceiverLink } from "@/engine/session";
 import {
@@ -103,6 +104,7 @@ const INITIAL = {
   selectedPeer: null, // sender: whose transfer the detail panels show
   place: null, // where this browser says it is: { lat, lon, city, tz }, or null when hidden
   peerPlace: null, // receiver: where the sender says it is
+  frames: [], // hidden frames, one per streamed download, that make the browser start it
   wake: "not requested",
 };
 
@@ -769,15 +771,33 @@ export class AppController {
     setTimeout(() => mailbox.close(), 1500); // give the removals time to go out
   }
 
-  /** The receiver chose to save, with a folder (Chrome, Edge) or as downloads (other browsers). */
-  async acceptTransfer({ asDownloads = false } = {}) {
+  /**
+   * The receiver chose to start. How it is saved: "stream" (each file goes to the browser's downloads as it
+   * arrives, any size, nothing to allow), "folder" (a chosen folder, Chrome and Edge ask permission) or "blobs"
+   * (small transfers held in memory with a Save link each, for browsers that can do neither).
+   */
+  async acceptTransfer({ mode } = {}) {
     const job = this.job;
+    const { caps } = this.state;
+    const how =
+      mode ??
+      (caps.canStream ? "stream" : caps.canPickFolder ? "folder" : "blobs");
     try {
-      const dest =
-        this.state.caps.canPickFolder && !asDownloads
-          ? await FolderDestination.pick()
-          : new DownloadDestination();
-      if (dest instanceof DownloadDestination) {
+      let dest;
+      if (how === "folder") {
+        dest = await FolderDestination.pick();
+      } else if (how === "stream") {
+        dest = new StreamDestination({
+          onFrames: (frames) => this.set({ frames }),
+        });
+        this.downloads = dest;
+        await dest.register().catch(() => {
+          throw new Error(
+            "This browser would not set up downloads for this page. Try saving into a folder instead, or use another browser.",
+          );
+        });
+      } else {
+        dest = new DownloadDestination();
         dest.onSaved = () => this.queueRefresh();
         this.downloads = dest;
       }
@@ -788,7 +808,7 @@ export class AppController {
       if (error?.name === "SecurityError")
         this.fail(
           new Error(
-            "Your browser does not let websites save into that folder. Choose a different one, or use Save files one by one and put each file wherever you like.",
+            "Your browser does not let websites save into that folder. Choose a different one, or just press Start to save to your downloads.",
           ),
         );
       else if (error?.name !== "AbortError") this.fail(error);

@@ -2,7 +2,7 @@
 // connection it keeps what it has verified and tells the sender what is missing.
 //
 // Destination file system shape (see fs.js and the in-memory one used by the tests):
-//   size(path) -> number | null          open(path) -> writer { write(position, bytes), close(), abort() }
+//   size(path) -> number | null          open(path, size) -> writer { write(position, bytes), close(), abort() }
 //   readText(path) -> string | null      writeText(path, text)
 //   readPiece(path, start, end) -> Uint8Array      remove(path)
 //   kind: "folder" | "downloads"
@@ -581,7 +581,7 @@ export class ReceiverJob {
     st.chain = st.chain.then(async () => {
       if (this.ending) return;
       if (!st.writerPromise)
-        st.writerPromise = this.dest.open(this.finals[file]);
+        st.writerPromise = this.dest.open(this.finals[file], size);
       const writer = await st.writerPromise;
       await writer.write(piece * PIECE_BYTES, bytes);
     });
@@ -654,7 +654,7 @@ export class ReceiverJob {
         run.control.send({ t: "file-nack", file }).catch(() => undefined);
         return;
       }
-      if (n === 0) st.writerPromise = this.dest.open(this.finals[file]);
+      if (n === 0) st.writerPromise = this.dest.open(this.finals[file], size);
       const writer = await st.writerPromise;
       st.writerPromise = null;
       await writer.close();

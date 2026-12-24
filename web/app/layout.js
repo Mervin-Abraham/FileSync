@@ -5,7 +5,7 @@ import "./globals.css";
 export const metadata = {
   title: "FileSync Web",
   description:
-    "Send a whole phone backup to someone far away, browser to browser. Nothing is uploaded to a server.",
+    "File transfer on the web: send files or whole folders to someone far away, browser to browser. Nothing is uploaded to a server.",
   referrer: "no-referrer",
 };
 

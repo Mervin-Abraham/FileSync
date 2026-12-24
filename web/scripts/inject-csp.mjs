@@ -28,6 +28,9 @@ function buildPolicy(hashes, extra = []) {
     // The relay brokers: the only other place the page talks to, and only to leave and fetch encrypted connection details.
     `connect-src 'self' ${RELAY_BROKERS.map((url) => new URL(url).origin).join(" ")}`,
     "manifest-src 'self'",
+    // The service worker that streams received files to disk, and the hidden frames that start each download.
+    "worker-src 'self'",
+    "frame-src 'self'",
     "base-uri 'none'",
     "form-action 'none'",
     "object-src 'none'",
@@ -70,6 +73,8 @@ writeFileSync(
   X-Robots-Tag: noai, noimageai
 /_next/static/*
   Cache-Control: public, max-age=31536000, immutable
+/sw.js
+  Cache-Control: no-cache
 `,
 );
 console.log("Wrote _headers.");

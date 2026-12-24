@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Backdrop } from "@/components/backdrop";
+import { DownloadFrames } from "@/components/download-frames";
 import { FlowSteps } from "@/components/flow-steps";
 import { LocationToggle } from "@/components/location-toggle";
 import { Wordmark } from "@/components/logo";
@@ -111,6 +112,7 @@ export function AppShell({ children }) {
           className={`bg-background text-foreground relative isolate flex min-h-dvh flex-col ${dark ? "dark" : ""} ${change === "fade" ? "theme-fade" : ""}`}
         >
           <Backdrop />
+          <DownloadFrames />
           {change && change !== "fade" && (
             <span
               aria-hidden

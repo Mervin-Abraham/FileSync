@@ -88,7 +88,7 @@ export function Home() {
             className="rise text-5xl leading-[1.02] font-semibold tracking-tight text-balance sm:text-7xl"
             style={{ "--i": 0 }}
           >
-            Send a phone backup{" "}
+            File transfer on the web,{" "}
             <span className="text-gradient">around the world.</span>
           </h1>
           <p
@@ -201,7 +201,7 @@ export function Home() {
           <p>{TIER_TEXT[caps.tier]}</p>
           <p>
             Keep both computers awake and this page open while it runs. A big
-            backup takes hours.
+            transfer takes hours.
           </p>
         </div>
       </section>
