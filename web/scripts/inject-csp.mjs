@@ -62,8 +62,12 @@ writeFileSync(
   Content-Security-Policy: ${buildPolicy(allHashes, ["frame-ancestors 'none'"])}
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
-  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=(), browsing-topics=()
   Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+  Strict-Transport-Security: max-age=31536000
+  X-Permitted-Cross-Domain-Policies: none
+  X-Robots-Tag: noai, noimageai
 /_next/static/*
   Cache-Control: public, max-age=31536000, immutable
 `,

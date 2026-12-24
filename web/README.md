@@ -61,13 +61,13 @@ into the sender's own tab is ignored on purpose, so a running transfer is never 
 
 ## Layout
 
-| Folder | What is in it |
-| --- | --- |
-| `engine/` | The transfer itself: WebRTC link, relay mailbox (MQTT), invitation crypto, piece hashing, sender and receiver jobs, resume, saving to disk. No UI code. |
-| `lib/` | The controller that connects the engine to the screens, plus small helpers. |
-| `components/` | The screens (React, shadcn/ui, Tailwind). |
-| `scripts/` | Post-build steps: add the CSP, write `SHA256SUMS.txt`. |
-| `tests/` | Unit tests, in-memory transfer tests (sender against receiver), and controller tests (browser history, reconnect helpers). |
+| Folder        | What is in it                                                                                                                                           |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine/`     | The transfer itself: WebRTC link, relay mailbox (MQTT), invitation crypto, piece hashing, sender and receiver jobs, resume, saving to disk. No UI code. |
+| `lib/`        | The controller that connects the engine to the screens, plus small helpers.                                                                             |
+| `components/` | The screens (React, shadcn/ui, Tailwind).                                                                                                               |
+| `scripts/`    | Post-build steps: add the CSP, write `SHA256SUMS.txt`.                                                                                                  |
+| `tests/`      | Unit tests, in-memory transfer tests (sender against receiver), and controller tests (browser history, reconnect helpers).                              |
 
 The code is plain JavaScript (no TypeScript) on Next.js 16 and React 19, built as a static export.
 
@@ -97,6 +97,23 @@ variable `CLOUDFLARE_DEPLOY` to `true`. Until then the workflow only tests and b
 Content-Security-Policy as the page's meta tag plus `frame-ancestors 'none'` (so the page cannot be framed),
 `nosniff`, no referrer, no camera or microphone, and one-year caching for the hashed files. Hosts that ignore
 `_headers` still get the meta-tag policy.
+
+**Traffic rules, and what they can and cannot do:**
+
+- `public/robots.txt` turns away the known AI crawlers (GPTBot, ClaudeBot, Google-Extended, PerplexityBot, CCBot,
+  Bytespider, Applebot-Extended, Amazonbot, Meta and others) and carries Cloudflare's `Content-Signal` line
+  (`ai-train=no, ai-input=no`) while still welcoming ordinary search engines. Every page also gets
+  `X-Robots-Tag: noai, noimageai`. Both are requests that well-behaved crawlers honour; they cannot force a rude one.
+- The headers also set `Cross-Origin-Resource-Policy: same-origin`, a one-year `Strict-Transport-Security`,
+  and switch off ad-topic APIs. Cloudflare's network absorbs floods of traffic (DDoS protection) on every plan,
+  with nothing to set up.
+- Blocking a crawler by force, and limiting requests per visitor, are **zone** features of Cloudflare, so they
+  need your own domain added to Cloudflare, not a `*.workers.dev` address. With a domain: turn on
+  Security > Bots > Block AI bots (or AI Crawl Control), and add a rate limiting rule for requests to `/` (for
+  example 60 per minute per IP, action Block for a minute). The files are the only thing the site serves, so there
+  is nothing else to protect behind them.
+- Not covered by any of this: the public MQTT relays used for the handshake (their traffic is a few small encrypted
+  messages) and the direct WebRTC connection between the two browsers, which never touches this site or Cloudflare.
 
 **Another host:** run `npm run build` and upload `web/out`. It must be served over HTTPS, because browsers only
 allow the folder picker and secure random numbers there. If it is served from a sub-path (GitHub Pages at

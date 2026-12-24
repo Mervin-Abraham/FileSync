@@ -154,6 +154,15 @@ export function ReviewPanel() {
                 ? "Choose a folder and start"
                 : "Start, saving as downloads"}
             </Button>
+            {caps.canPickFolder && (
+              <Button
+                size="lg"
+                variant="outline"
+                onClick={() => void app.acceptTransfer({ asDownloads: true })}
+              >
+                Save files one by one
+              </Button>
+            )}
             <Button
               size="lg"
               variant="ghost"
@@ -162,6 +171,14 @@ export function ReviewPanel() {
               Decline
             </Button>
           </div>
+          {caps.canPickFolder && (
+            <p className="text-muted-foreground max-w-prose text-sm">
+              Save wherever you like. Chrome and Edge themselves refuse a few
+              places (Downloads, Desktop, Documents and system folders) and say
+              so. If that happens, pick another folder, or save the files one by
+              one and your browser puts each where you choose.
+            </p>
+          )}
           {!caps.canPickFolder && (
             <p className="text-muted-foreground text-sm">
               This browser cannot save into a folder, so each finished file is

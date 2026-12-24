@@ -770,12 +770,13 @@ export class AppController {
   }
 
   /** The receiver chose to save, with a folder (Chrome, Edge) or as downloads (other browsers). */
-  async acceptTransfer() {
+  async acceptTransfer({ asDownloads = false } = {}) {
     const job = this.job;
     try {
-      const dest = this.state.caps.canPickFolder
-        ? await FolderDestination.pick()
-        : new DownloadDestination();
+      const dest =
+        this.state.caps.canPickFolder && !asDownloads
+          ? await FolderDestination.pick()
+          : new DownloadDestination();
       if (dest instanceof DownloadDestination) {
         dest.onSaved = () => this.queueRefresh();
         this.downloads = dest;
@@ -784,7 +785,13 @@ export class AppController {
       this.destName = dest.name;
       await job.accept({ dest, overwrite: this.state.settings.overwrite });
     } catch (error) {
-      if (error?.name !== "AbortError") this.fail(error);
+      if (error?.name === "SecurityError")
+        this.fail(
+          new Error(
+            "Your browser does not let websites save into that folder. Choose a different one, or use Save files one by one and put each file wherever you like.",
+          ),
+        );
+      else if (error?.name !== "AbortError") this.fail(error);
     }
   }
 
