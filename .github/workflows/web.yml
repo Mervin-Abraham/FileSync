@@ -1,7 +1,8 @@
 name: Web
 
 # FileSync Web (the browser app in web/): tested and built on every pull request, with a dry run of the
-# Cloudflare deploy to check its configuration. A change that lands on main is published to Cloudflare once
+# Cloudflare deploy to check its configuration. Work goes feature branch -> staging -> main, so pull requests
+# into staging are tested too. A change that lands on main is published to Cloudflare once
 # the repository variable CLOUDFLARE_DEPLOY is set to "true" and the two secrets below exist:
 #   CLOUDFLARE_API_TOKEN   an API token allowed to edit Workers
 #   CLOUDFLARE_ACCOUNT_ID  the Cloudflare account that owns the site
@@ -9,10 +10,10 @@ name: Web
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "staging"]
     paths: ["web/**", ".github/workflows/web.yml"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "staging"]
     paths: ["web/**", ".github/workflows/web.yml"]
   workflow_dispatch:
 
