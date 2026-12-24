@@ -4,6 +4,7 @@
 import {
   APP_VERSION,
   CONNECT_TIMEOUT_S,
+  LINK_SECRET_BYTES,
   SETTINGS_KEY,
   SNAPSHOT_INTERVAL_MS,
 } from "@/engine/config";
@@ -15,12 +16,14 @@ import {
   fromFileList,
   pickFolder,
 } from "@/engine/fs";
+import { BAD_KEY, SenderHub } from "@/engine/hub";
+import { localPlace } from "@/engine/places";
 import { ReceiverJob } from "@/engine/receiver";
-import { SenderJob } from "@/engine/sender";
-import { ReceiverLink, SenderLink } from "@/engine/session";
+import { ReceiverLink } from "@/engine/session";
 import {
   buildInvite,
   deriveKey,
+  newPeerId,
   open,
   parseInvite,
   roomTopics,
@@ -29,12 +32,17 @@ import {
 import { Mailbox } from "@/engine/mailbox";
 import { WakeLock } from "@/engine/wakelock";
 
-const DEFAULT_SETTINGS = { theme: "light", overwrite: "rename" };
+const DEFAULT_SETTINGS = {
+  theme: "dark",
+  overwrite: "rename",
+  shareLocation: true, // tell the other side roughly where this browser is (the city of its time zone)
+  requireApproval: false, // sender: let each receiver in by hand
+};
 
 // How long a receiver looks for the sender's invitation on the relay before saying it cannot be found.
 const OFFER_WAIT_MS = 15_000;
-// While waiting for the other side to come back, the sender posts a fresh offer this often, because an old one goes stale.
-const REOFFER_MS = 120_000;
+// Until the sender answers, a receiver leaves a fresh join note this often, in case the relay dropped the last one.
+const JOIN_RETRY_MS = 8000;
 
 const ACTIVE_PHASES = new Set([
   "receiving",
@@ -91,6 +99,10 @@ const INITIAL = {
     waitedSeconds: 0,
   },
   job: null,
+  peers: [], // sender: one entry per receiver, see SenderHub.summaries()
+  selectedPeer: null, // sender: whose transfer the detail panels show
+  place: null, // where this browser says it is: { lat, lon, city, tz }, or null when hidden
+  peerPlace: null, // receiver: where the sender says it is
   wake: "not requested",
 };
 
@@ -104,6 +116,9 @@ export class AppController {
     this.netTimer = null;
     this.mailbox = null;
     this.relayTopics = null;
+    this.hub = null; // sender: serves every receiver of the link
+    this.peerId = null; // receiver: the id this browser uses on the relay, kept when it reconnects
+    this.source = null; // sender: what is being sent
     this.session = null; // what both sides keep so a dropped connection can be rebuilt through the same link
     this.resumeId = 0;
     this.resumeRunning = false;
@@ -216,19 +231,28 @@ export class AppController {
     this.set({ ready: true, caps, settings });
     window.addEventListener("popstate", (event) => this.onPopState(event));
     window.addEventListener("beforeunload", (event) => {
-      if (this.job && ACTIVE_PHASES.has(this.job.phase)) {
+      if (
+        (this.job && ACTIVE_PHASES.has(this.job.phase)) ||
+        this.hub?.activeCount
+      ) {
         event.preventDefault();
         event.returnValue = "";
       }
     });
-    this.openLinkFromAddress();
+    // One tick later: Next.js wraps history.pushState only after this start-up code has run, and entries pushed
+    // before that lack its keys, which makes it reload the whole page when a later step goes back to one.
+    setTimeout(() => this.openLinkFromAddress(), 0);
     // A link opened in a tab that is already showing this page only changes the part after the #.
     window.addEventListener("hashchange", () => this.openLinkFromAddress());
   }
 
   /** If the address carries a transfer link, start receiving from it and clear it from the address bar. */
   openLinkFromAddress() {
-    if (!window.location.hash.startsWith("#r=")) return;
+    if (
+      typeof window === "undefined" ||
+      !window.location.hash.startsWith("#r=")
+    )
+      return;
     const url = window.location.href;
     // Keep whatever the history entry already holds: Next.js stores its own keys there, and an entry
     // without them makes the browser reload the whole page when you go back to it.
@@ -238,10 +262,7 @@ export class AppController {
       window.location.pathname + window.location.search,
     );
     // Never throw away a running send or an open connection because a link was pasted into this tab.
-    const sending =
-      this.state.role === "send" &&
-      this.job?.progress?.counts &&
-      this.state.step !== "home";
+    const sending = this.state.role === "send" && this.state.step !== "home";
     if (sending || (this.state.step !== "home" && this.isBusy())) {
       this.set({
         notice:
@@ -301,6 +322,7 @@ export class AppController {
   isBusy() {
     const { step } = this.state;
     if (["link", "connecting", "password"].includes(step)) return true;
+    if (step === "transfer" && this.hub?.activeCount) return true;
     const phase = this.job?.phase;
     return (
       step === "transfer" &&
@@ -319,6 +341,8 @@ export class AppController {
     } else if (step === "ready") this.set({ step: "pick", error: "" });
     else if (step === "link" || step === "connecting") {
       this.stopNetWatch();
+      this.hub?.close();
+      this.hub = null;
       this.closeRelay();
       this.link?.close();
       this.link = null;
@@ -353,6 +377,9 @@ export class AppController {
 
   teardown() {
     this.cancelResume();
+    this.hub?.close();
+    this.hub = null;
+    this.source = null;
     this.closeRelay();
     this.downloads?.dispose();
     this.downloads = null;
@@ -419,12 +446,7 @@ export class AppController {
       this.fail(new Error("Nothing to send: that folder has no files in it."));
       return;
     }
-    this.job = new SenderJob({
-      files,
-      root,
-      tier: this.state.caps.tier,
-      onChange: () => this.queueRefresh(),
-    });
+    this.source = { files, root, tier: this.state.caps.tier };
     const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
     this.set({
       step: "ready",
@@ -437,76 +459,103 @@ export class AppController {
     this.password = password;
     this.set({ busy: true, error: "" });
     try {
+      this.hub?.close();
+      this.hub = null;
       this.closeRelay();
-      this.link?.close();
-      const link = new SenderLink();
-      const generation = ++this.linkGeneration;
-      this.link = link;
-      link.subscribe((state) => this.onLinkState(link, generation, state));
-      const blob = await link.createOffer();
+      const secret = crypto.getRandomValues(new Uint8Array(LINK_SECRET_BYTES));
       const [key, topics] = await Promise.all([
-        deriveKey(link.secret, password),
-        roomTopics(link.secret),
+        deriveKey(secret, password),
+        roomTopics(secret),
       ]);
       const mailbox = new Mailbox();
       this.mailbox = mailbox;
       this.relayTopics = topics;
-      this.session = {
-        secret: link.secret,
+      await mailbox.connected(12_000);
+      const settings = this.state.settings;
+      const place = settings.shareLocation ? localPlace() : null;
+      const hub = new SenderHub({
+        secret,
         key,
         topics,
-        lastOffer: null,
-        lastAnswer: null,
-      };
-      await mailbox.post(topics.offer, await seal(key, "offer", blob));
-      if (this.link !== link) return; // the person went back meanwhile
-      mailbox.listen(topics.answer, async (sealed) => {
-        if (this.link !== link || this.state.step !== "link") return;
-        try {
-          const answer = await open(key, "answer", sealed);
-          this.session.lastAnswer = sealed;
-          await this.submitReply(answer);
-        } catch {
-          /* not made with this link's key: ignore it */
-        }
+        mailbox,
+        source: this.source,
+        place,
+        requireApproval: settings.requireApproval,
+        onChange: () => this.onHubChange(),
       });
+      this.hub = hub;
+      hub.start();
       this.set({
         busy: false,
         step: "link",
+        place,
+        peers: [],
+        selectedPeer: null,
         link: {
           ...INITIAL.link,
           url: buildInvite(
             window.location.origin + window.location.pathname,
-            link.secret,
+            secret,
             Boolean(password),
           ),
-          state: link.state,
+          state: "waiting-reply",
         },
       });
     } catch (error) {
+      this.hub?.close();
+      this.hub = null;
       this.closeRelay();
       this.set({ busy: false, step: "ready", error: error.message });
     }
   }
 
-  /** Sender: the receiver's answer arrived through the relay. */
-  async submitReply(answer) {
-    const link = this.link;
-    if (!link) return;
-    this.set({ busy: true, error: "" });
-    try {
+  /** Something about a receiver changed: pick who the detail panels show, and move to the transfer screen once someone is connected. */
+  onHubChange() {
+    const hub = this.hub;
+    if (!hub) return;
+    const peers = hub.summaries();
+    let selected = peers.find((p) => p.id === this.state.selectedPeer);
+    if (!selected || ["removed", "declined"].includes(selected.state))
+      selected = peers.find((p) => p.state === "open") ?? peers[0];
+    const peer = selected ? hub.peers.get(selected.id) : null;
+    this.job = peer?.job ?? null;
+    this.set({ selectedPeer: selected?.id ?? null });
+    const connected = peers.some((p) => p.state === "open");
+    if (connected && this.state.step === "link") {
       this.set({
-        step: "connecting",
-        link: { ...this.state.link, stage: "They opened it. Connecting…" },
+        step: "transfer",
+        link: { ...this.state.link, type: selected?.type ?? "unknown" },
       });
-      this.startNetWatch(link); // count the waiting from now
-      await link.acceptReply(answer);
-      this.set({ busy: false });
-    } catch (error) {
-      // If this attempt was already given up or replaced, its late error is not news.
-      if (this.link !== link) return;
-      this.set({ step: "link", busy: false, error: error.message });
+      this.startTimers();
     }
+    this.queueRefresh();
+  }
+
+  selectPeer(id) {
+    this.set({ selectedPeer: id });
+    this.onHubChange();
+  }
+
+  approvePeer(id) {
+    this.hub?.approve(id);
+  }
+
+  declinePeer(id) {
+    this.hub?.decline(id);
+  }
+
+  removePeer(id) {
+    this.hub?.remove(id);
+  }
+
+  pausePeer(id, paused) {
+    this.hub?.setPaused(id, paused);
+  }
+
+  /** Sender: let each new receiver in by hand (or not). Takes effect for the next one to open the link. */
+  setRequireApproval(required) {
+    this.updateSettings({ requireApproval: required });
+    if (this.hub) this.hub.requireApproval = required;
   }
 
   // ---- receiver ----
@@ -554,43 +603,37 @@ export class AppController {
       ]);
       const mailbox = new Mailbox();
       this.mailbox = mailbox;
+      this.peerId = newPeerId();
       this.relayTopics = topics;
-      const sealedOffer = await this.firstMessage(
-        mailbox,
-        topics.offer,
-        OFFER_WAIT_MS,
-      );
       this.session = {
         secret: invite.secret,
         key,
         topics,
-        lastOffer: sealedOffer,
-        lastAnswer: null,
+        peerId: this.peerId,
+        lastOffer: null,
       };
+      const place = this.state.settings.shareLocation ? localPlace() : null;
+      this.set({ place });
+      const offer = await this.awaitOffer(mailbox, this.session, {
+        timeoutMs: OFFER_WAIT_MS,
+        onPending: () =>
+          this.setStage(
+            "The sender has to let you in. This page starts by itself once they do.",
+          ),
+        hasPassword: invite.hasPassword,
+      }).catch((error) => {
+        wrongPassword = Boolean(error.wrongPassword);
+        throw error;
+      });
       if (this.link !== link) return;
-      let blob;
-      try {
-        blob = await open(key, "offer", sealedOffer);
-      } catch {
-        wrongPassword = invite.hasPassword;
-        throw new Error(
-          invite.hasPassword
-            ? "That password is not right. Try again."
-            : "This invitation could not be read. Ask for a new link.",
-        );
-      }
       this.set({
+        peerPlace: offer.place ?? null,
         link: {
           ...this.state.link,
           stage: "Found it. Connecting to the sender…",
         },
       });
-      const answer = await link.acceptOffer(blob);
-      if (!link.secret.every((byte, i) => byte === invite.secret[i]))
-        throw new Error(
-          "This invitation does not match its link. Ask for a new link.",
-        );
-      await mailbox.post(topics.answer, await seal(key, "answer", answer));
+      await this.answerOffer(link, mailbox, this.session, offer);
       this.startNetWatch(link);
       this.set({ busy: false });
     } catch (error) {
@@ -606,44 +649,121 @@ export class AppController {
     }
   }
 
-  /** Resolves with the first message in `topic` that `accept` allows, or rejects with a plain explanation if none comes in time (`timeoutMs` null waits for ever). */
-  firstMessage(mailbox, topic, timeoutMs, accept = () => true) {
+  /**
+   * Receiver: leave a join note for the sender and wait for its offer, which comes back on this receiver's own topic.
+   * Resolves with the offer, or rejects with a plain reason (not found in time, sender full, declined, removed).
+   * `timeoutMs` null waits for ever (used while coming back after a drop).
+   */
+  awaitOffer(
+    mailbox,
+    session,
+    { timeoutMs, onPending = () => {}, hasPassword = false },
+  ) {
+    const { key, topics, peerId } = session;
+    const place = this.state.settings.shareLocation ? localPlace() : null;
     return new Promise((resolve, reject) => {
       let stop = () => {};
       let timer = null;
-      const fail = (error) => {
+      let retry = null;
+      let done = false;
+      const finish = (settle, value) => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
+        clearInterval(retry);
         stop();
-        reject(error);
+        settle(value);
       };
-      if (timeoutMs !== null)
-        timer = setTimeout(
-          () =>
-            fail(
-              new Error(
-                "Could not find that invitation. The link may have expired, or the sender closed their page. Ask them for a new link.",
-              ),
-            ),
-          timeoutMs,
+      const notFound = () =>
+        finish(
+          reject,
+          new Error(
+            "Could not find that invitation. The link may have expired, or the sender closed their page. Ask them for a new link.",
+          ),
         );
-      stop = mailbox.listen(topic, (text) => {
-        if (!accept(text)) return;
-        clearTimeout(timer);
-        stop();
-        resolve(text);
+      if (timeoutMs !== null) timer = setTimeout(notFound, timeoutMs);
+      const leaveNote = async () => {
+        try {
+          await mailbox.post(
+            topics.join(peerId),
+            await seal(key, "join", JSON.stringify({ place })),
+          );
+        } catch (error) {
+          finish(reject, error);
+        }
+      };
+      stop = mailbox.listen(topics.offer(peerId), async (sealed) => {
+        if (done || sealed === session.lastOffer) return;
+        const refuse = (text, extra = {}) =>
+          finish(reject, Object.assign(new Error(text), extra));
+        if (sealed === BAD_KEY)
+          return hasPassword
+            ? refuse("That password is not right. Try again.", {
+                wrongPassword: true,
+              })
+            : refuse("This invitation could not be read. Ask for a new link.");
+        let message;
+        try {
+          message = JSON.parse(await open(key, "offer", sealed));
+        } catch {
+          return;
+        }
+        if (done || !message) return;
+        if (message.status === "pending") {
+          clearTimeout(timer); // being let in can take as long as the sender likes
+          clearInterval(retry);
+          return onPending();
+        }
+        if (message.status === "full")
+          return refuse(
+            `The sender already has ${message.max ?? "all"} receivers. Ask them to make room, then open the link again.`,
+            { final: true },
+          );
+        if (message.status === "declined")
+          return refuse("The sender did not let you in.", { final: true });
+        if (message.status === "removed")
+          return refuse("The sender stopped sending to you.", { final: true });
+        if (typeof message.blob === "string" && message.id) {
+          session.lastOffer = sealed;
+          finish(resolve, message);
+        }
       });
-      mailbox.connected(timeoutMs ?? 30_000).catch(fail);
+      mailbox
+        .connected(timeoutMs ?? 30_000)
+        .then(() => {
+          void leaveNote();
+          retry = setInterval(() => void leaveNote(), JOIN_RETRY_MS);
+        })
+        .catch((error) => finish(reject, error));
     });
   }
 
-  /** Remove what was left on the relay and stop using it. */
+  /** Receiver: take the sender's offer and leave the answer where it is looked for. */
+  async answerOffer(link, mailbox, session, offer) {
+    const answer = await link.acceptOffer(offer.blob);
+    if (!link.secret.every((byte, i) => byte === session.secret[i]))
+      throw new Error(
+        "This invitation does not match its link. Ask for a new link.",
+      );
+    await mailbox.post(
+      session.topics.answer(session.peerId),
+      await seal(
+        session.key,
+        "answer",
+        JSON.stringify({ id: offer.id, blob: answer }),
+      ),
+    );
+  }
+
+  /** Remove what this receiver left on the relay and stop using it. */
   closeRelay() {
     const mailbox = this.mailbox;
     if (!mailbox) return;
     this.mailbox = null;
-    if (this.relayTopics && this.state.role === "send") {
-      mailbox.clear(this.relayTopics.offer);
-      mailbox.clear(this.relayTopics.answer);
+    const topics = this.relayTopics;
+    if (topics && this.state.role === "receive" && this.peerId) {
+      mailbox.clear(topics.join(this.peerId));
+      mailbox.clear(topics.answer(this.peerId));
     }
     this.relayTopics = null;
     setTimeout(() => mailbox.close(), 1500); // give the removals time to go out
@@ -757,7 +877,9 @@ export class AppController {
 
   stopTransfer() {
     this.cancelResume();
-    this.job.stop();
+    const peer = this.state.selectedPeer;
+    if (this.hub && peer) this.hub.stopPeer(peer);
+    else this.job?.stop();
   }
 
   // ---- coming back after a lost connection ----
@@ -789,15 +911,13 @@ export class AppController {
    * the sender leaves a fresh offer, the receiver picks it up. It keeps trying until it works or the person gives up.
    */
   async resumeConnection() {
-    if (this.resumeRunning || !this.session) return;
+    if (this.resumeRunning || !this.session || this.state.role !== "receive")
+      return;
     this.resumeRunning = true;
     const id = ++this.resumeId;
     try {
       while (this.resumeId === id && this.job?.phase === "lost") {
-        const opened =
-          this.state.role === "send"
-            ? await this.resumeAsSender(id)
-            : await this.resumeAsReceiver(id);
+        const opened = await this.resumeAsReceiver(id);
         if (opened) return;
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
@@ -822,40 +942,6 @@ export class AppController {
     void this.resumeConnection();
   }
 
-  async resumeAsSender(id) {
-    const s = this.session;
-    this.closeRelay();
-    this.link?.close();
-    const link = new SenderLink();
-    const generation = ++this.linkGeneration;
-    this.link = link;
-    link.subscribe((state) => this.onLinkState(link, generation, state));
-    this.setStage("Waiting for them to come back. The same link still works.");
-    const blob = await link.createOffer(s.secret);
-    const mailbox = new Mailbox();
-    this.mailbox = mailbox;
-    this.relayTopics = s.topics;
-    await mailbox.post(s.topics.offer, await seal(s.key, "offer", blob));
-    let sealed;
-    try {
-      sealed = await this.firstMessage(
-        mailbox,
-        s.topics.answer,
-        REOFFER_MS,
-        (t) => t !== s.lastAnswer,
-      );
-    } catch {
-      return false; // nobody yet: post a fresh offer
-    }
-    if (this.resumeId !== id) return false;
-    s.lastAnswer = sealed;
-    this.setStage("They are back. Reconnecting…");
-    void link
-      .acceptReply(await open(s.key, "answer", sealed))
-      .catch(() => undefined);
-    return this.waitOpen(link, CONNECT_TIMEOUT_S * 1000);
-  }
-
   async resumeAsReceiver(id) {
     const s = this.session;
     this.closeRelay();
@@ -870,18 +956,20 @@ export class AppController {
     const mailbox = new Mailbox();
     this.mailbox = mailbox;
     this.relayTopics = s.topics;
-    const sealed = await this.firstMessage(
-      mailbox,
-      s.topics.offer,
-      null,
-      (t) => t !== s.lastOffer,
-    );
+    let offer;
+    try {
+      offer = await this.awaitOffer(mailbox, s, { timeoutMs: null });
+    } catch (error) {
+      if (!error.final) return false; // the relay was unreachable: try again
+      // The sender said no, so coming back will not help.
+      this.cancelResume();
+      this.set({ notice: error.message });
+      this.job?.stop();
+      return true;
+    }
     if (this.resumeId !== id) return false;
-    s.lastOffer = sealed;
     this.setStage("The sender is back. Reconnecting…");
-    const answer = await link.acceptOffer(await open(s.key, "offer", sealed));
-    if (!link.secret.every((byte, i) => byte === s.secret[i])) return false;
-    await mailbox.post(s.topics.answer, await seal(s.key, "answer", answer));
+    await this.answerOffer(link, mailbox, s, offer);
     return this.waitOpen(link, CONNECT_TIMEOUT_S * 1000);
   }
 
@@ -904,10 +992,15 @@ export class AppController {
 
   refresh() {
     const job = this.job;
-    if (!job) return;
+    const peers = this.hub ? this.hub.summaries() : this.state.peers;
+    if (!job) {
+      if (this.hub) this.set({ peers });
+      return;
+    }
     const p = job.progress;
     const snapshot = p?.snapshot();
     this.set({
+      peers,
       wake: this.wake.result,
       job: {
         phase: job.phase,
@@ -927,7 +1020,8 @@ export class AppController {
       },
     });
     const phase = job.phase;
-    if (phase === "lost") void this.resumeConnection();
+    if (phase === "lost" && this.state.role === "receive")
+      void this.resumeConnection();
     if (phase === "receiving" || phase === "sending") void this.wake.start();
     else if (["finished", "stopped", "failed", "refused"].includes(phase))
       void this.wake.stop();

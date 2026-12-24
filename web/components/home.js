@@ -11,7 +11,7 @@ import {
   ServerOff,
   ShieldCheck,
 } from "lucide-react";
-import { HandoverArt } from "@/components/handover-art";
+import { Globe } from "@/components/globe";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { TIER_TEXT } from "@/engine/capabilities";
@@ -31,7 +31,7 @@ const STEPS = [
   [
     ShieldCheck,
     "They open it",
-    "The transfer starts by itself, straight from your browser to theirs.",
+    "Each person who opens it starts receiving by itself, straight from your browser to theirs.",
   ],
 ];
 
@@ -58,24 +58,51 @@ const FACTS = [
   ],
 ];
 
+// A loop that shows what the page does: one sender in Mumbai, three people opening the same link.
+const DEMO_ME = {
+  place: { lat: 19.1, lon: 72.9, city: "Mumbai", tz: "" },
+  label: "Sender · Mumbai",
+};
+const demo = (id, label, lat, lon, speed, shift) => ({
+  id,
+  label,
+  place: { lat, lon, city: label, tz: "" },
+  state: "open",
+  speed,
+  progress: (t) => (t * 0.045 + shift) % 1,
+});
+const DEMO_PEERS = [
+  demo("a", "London", 51.5, -0.1, 0.8, 0.1),
+  demo("b", "São Paulo", -23.5, -46.6, 0.45, 0.45),
+  demo("c", "Sydney", -33.9, 151.2, 0.6, 0.75),
+];
+
 export function Home() {
   const app = useController();
   const { caps } = useAppState();
   return (
-    <div className="space-y-20 pt-2 sm:pt-6">
-      <section className="grid items-center gap-10 lg:grid-cols-[1.05fr_1fr]">
-        <div className="space-y-6">
-          <h1 className="text-4xl leading-[1.06] font-medium text-balance sm:text-6xl">
-            Send a whole phone backup to someone far away.
+    <div className="space-y-24 pt-2 sm:pt-4">
+      <section className="relative grid items-center gap-6 lg:grid-cols-[1fr_1.05fr]">
+        <div className="relative z-10 space-y-6">
+          <h1
+            className="rise text-5xl leading-[1.02] font-semibold tracking-tight text-balance sm:text-7xl"
+            style={{ "--i": 0 }}
+          >
+            Send a phone backup{" "}
+            <span className="text-gradient">around the world.</span>
           </h1>
-          <p className="text-muted-foreground max-w-xl text-lg text-pretty">
-            Straight from your browser to theirs, encrypted. There is no server
-            in the middle, nothing to install and no account.
+          <p
+            className="rise text-muted-foreground max-w-xl text-lg text-pretty"
+            style={{ "--i": 1 }}
+          >
+            One link. Everyone you give it to downloads straight from your
+            browser, encrypted. No server in the middle, nothing to install, no
+            account.
           </p>
-          <div className="flex flex-wrap gap-3 pt-1">
+          <div className="rise flex flex-wrap gap-3 pt-1" style={{ "--i": 2 }}>
             <Button
               size="lg"
-              className="h-12 px-6 text-base"
+              className="h-12 rounded-full px-7 text-base"
               onClick={() => app.startSend()}
               disabled={!caps.supported}
             >
@@ -85,7 +112,7 @@ export function Home() {
             <Button
               size="lg"
               variant="outline"
-              className="bg-card h-12 px-6 text-base"
+              className="h-12 rounded-full px-7 text-base backdrop-blur"
               onClick={() => app.startReceive()}
               disabled={!caps.supported}
             >
@@ -93,11 +120,21 @@ export function Home() {
               Receive files
             </Button>
           </div>
-          <p className="text-muted-foreground text-sm">
+          <p
+            className="rise text-muted-foreground text-sm"
+            style={{ "--i": 3 }}
+          >
             Got a link? Just open it. This page will start receiving by itself.
           </p>
         </div>
-        <HandoverArt className="mx-auto w-full max-w-xl" />
+        <Globe
+          me={DEMO_ME}
+          peers={DEMO_PEERS}
+          pinging
+          follow={false}
+          label="A globe: one sender in Mumbai sending to people in London, São Paulo and Sydney"
+          className="mx-auto w-full max-w-[640px] drop-shadow-[0_0_60px_rgb(192_38_211/0.25)]"
+        />
       </section>
 
       {!caps.supported && (
@@ -118,10 +155,10 @@ export function Home() {
           {STEPS.map(([Icon, title, text], i) => (
             <li key={title} className="surface space-y-3 p-6">
               <div className="flex items-center justify-between">
-                <span className="bg-primary/10 text-primary flex size-11 items-center justify-center rounded-full">
+                <span className="flex size-12 items-center justify-center rounded-2xl bg-linear-to-br from-[#ff4fa3] to-[#8b3cf0] text-white shadow-[0_10px_24px_-10px_rgb(224_53_154/0.7)]">
                   <Icon size={22} aria-hidden />
                 </span>
-                <span className="text-muted-foreground/60 font-serif text-4xl">
+                <span className="text-gradient font-serif text-5xl font-semibold">
                   {i + 1}
                 </span>
               </div>

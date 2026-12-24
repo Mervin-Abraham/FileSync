@@ -1,6 +1,8 @@
 // The controller's browser-facing logic: the History buttons, a link opened in a busy tab, and the
 // helpers the automatic reconnect is built from. A tiny fake browser stands in for window and history.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BAD_KEY } from "../engine/hub";
+import { deriveKey, roomTopics, seal } from "../engine/invite";
 import { AppController } from "../lib/controller";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -180,43 +182,128 @@ describe("a link opened in a tab that is already in use", () => {
   });
 });
 
-describe("waiting for the other side to come back", () => {
+describe("asking the sender to let this browser in", () => {
+  const MAX = "00112233aabbccdd";
   const fakeMailbox = () => {
     const listeners = new Map();
+    const posted = [];
     return {
       listen(topic, fn) {
         listeners.set(topic, fn);
         return () => listeners.delete(topic);
       },
-      connected: () => new Promise(() => {}),
-      say: (topic, text) => listeners.get(topic)?.(text),
+      connected: async () => {},
+      post: async (topic, text) => void posted.push([topic, text]),
+      say: (topic, text) => listeners.get(topic)?.(text, topic),
       listening: (topic) => listeners.has(topic),
+      posted,
     };
   };
+  const setup = async () => {
+    const secret = new Uint8Array(16).fill(3);
+    return {
+      mailbox: fakeMailbox(),
+      session: {
+        key: await deriveKey(secret),
+        topics: await roomTopics(secret),
+        peerId: MAX,
+        lastOffer: null,
+      },
+    };
+  };
+  const offerFrom = (session, message) =>
+    seal(session.key, "offer", JSON.stringify(message));
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-  it("skips a message the filter refuses, and takes the next one", async () => {
-    const mailbox = fakeMailbox();
-    const got = app.firstMessage(mailbox, "t", null, (text) => text !== "old");
-    mailbox.say("t", "old");
-    mailbox.say("t", "new");
-    await expect(got).resolves.toBe("new");
-    expect(mailbox.listening("t")).toBe(false);
+  it("leaves a join note on its own topic and takes the first offer it has not seen", async () => {
+    const { mailbox, session } = await setup();
+    const got = app.awaitOffer(mailbox, session, { timeoutMs: null });
+    await tick();
+    expect(mailbox.posted[0][0]).toBe(session.topics.join(MAX));
+    const old = await offerFrom(session, { id: "old", blob: "A" });
+    session.lastOffer = old;
+    mailbox.say(session.topics.offer(MAX), old); // an offer it already used
+    mailbox.say(
+      session.topics.offer(MAX),
+      await offerFrom(session, { id: "new", blob: "B", place: null }),
+    );
+    await expect(got).resolves.toMatchObject({ id: "new", blob: "B" });
+    expect(mailbox.listening(session.topics.offer(MAX))).toBe(false);
   });
 
   it("gives a plain reason when no invitation turns up in time", async () => {
     vi.useFakeTimers();
     try {
-      const mailbox = fakeMailbox();
-      const got = app.firstMessage(mailbox, "t", 1000);
+      const { mailbox, session } = await setup();
+      const got = app.awaitOffer(mailbox, session, { timeoutMs: 1000 });
       const assertion = expect(got).rejects.toThrow(
         /Could not find that invitation/,
       );
       await vi.advanceTimersByTimeAsync(1001);
       await assertion;
-      expect(mailbox.listening("t")).toBe(false);
+      expect(mailbox.listening(session.topics.offer(MAX))).toBe(false);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("stops the clock once the sender says it will let this browser in", async () => {
+    vi.useFakeTimers();
+    try {
+      const { mailbox, session } = await setup();
+      let pending = 0;
+      const got = app.awaitOffer(mailbox, session, {
+        timeoutMs: 1000,
+        onPending: () => (pending += 1),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      mailbox.say(
+        session.topics.offer(MAX),
+        await offerFrom(session, { status: "pending" }),
+      );
+      await vi.waitFor(() => expect(pending).toBe(1)); // the note is opened with real crypto
+      await vi.advanceTimersByTimeAsync(60_000); // far past the timeout
+      mailbox.say(
+        session.topics.offer(MAX),
+        await offerFrom(session, { id: "x", blob: "B" }),
+      );
+      await expect(got).resolves.toMatchObject({ id: "x" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says plainly when the sender is full, declined it, or removed it", async () => {
+    for (const [message, expected] of [
+      [{ status: "full", max: 5 }, /already has 5 receivers/],
+      [{ status: "declined" }, /did not let you in/],
+      [{ status: "removed" }, /stopped sending to you/],
+    ]) {
+      const { mailbox, session } = await setup();
+      const got = app.awaitOffer(mailbox, session, { timeoutMs: null });
+      await tick();
+      mailbox.say(session.topics.offer(MAX), await offerFrom(session, message));
+      await expect(got).rejects.toMatchObject({ final: true });
+      await expect(got).rejects.toThrow(expected);
+    }
+  });
+
+  it("tells a wrong password apart from a link that cannot be read", async () => {
+    const { mailbox, session } = await setup();
+    const got = app.awaitOffer(mailbox, session, {
+      timeoutMs: null,
+      hasPassword: true,
+    });
+    await tick();
+    mailbox.say(session.topics.offer(MAX), BAD_KEY);
+    await expect(got).rejects.toMatchObject({ wrongPassword: true });
+    const second = await setup();
+    const other = app.awaitOffer(second.mailbox, second.session, {
+      timeoutMs: null,
+    });
+    await tick();
+    second.mailbox.say(second.session.topics.offer(MAX), BAD_KEY);
+    await expect(other).rejects.toThrow(/could not be read/);
   });
 
   it("reports whether a link opened, failed, or ran out of time", async () => {

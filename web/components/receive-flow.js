@@ -19,7 +19,7 @@ export function JoinStep() {
       title={reconnecting ? "Reconnect to continue" : "Open the sender's link"}
       intro={
         reconnecting
-          ? "Your progress is kept. Ask the sender for a new link and open it, or paste it here."
+          ? "Your progress is kept. Open the same link again, or paste it here, and the transfer carries on where it stopped."
           : "Opening the sender's link is enough: this page starts receiving by itself. If you cannot open it, paste it here."
       }
     >

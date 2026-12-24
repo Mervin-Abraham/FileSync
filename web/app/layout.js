@@ -1,5 +1,5 @@
 import "@fontsource-variable/hanken-grotesk";
-import "@fontsource-variable/newsreader";
+import "@fontsource-variable/outfit";
 import "./globals.css";
 
 export const metadata = {
@@ -9,7 +9,7 @@ export const metadata = {
   referrer: "no-referrer",
 };
 
-export const viewport = { themeColor: "#e8edef" };
+export const viewport = { themeColor: "#09050f" };
 
 export default function RootLayout({ children }) {
   return (

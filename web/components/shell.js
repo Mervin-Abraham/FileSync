@@ -3,14 +3,15 @@
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
-  Monitor,
-  Moon,
   ShieldCheck,
-  Sun,
   Waypoints,
 } from "lucide-react";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { Backdrop } from "@/components/backdrop";
 import { FlowSteps } from "@/components/flow-steps";
+import { LocationToggle } from "@/components/location-toggle";
+import { Wordmark } from "@/components/logo";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,15 +23,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { APP_VERSION } from "@/engine/config";
 import { PortalContainer } from "@/lib/portal";
@@ -86,8 +78,6 @@ function useSystemDark() {
   );
 }
 
-const ThemeIcon = { system: Monitor, light: Sun, dark: Moon };
-
 export function AppShell({ children }) {
   const app = useController();
   const { settings, ready, step, job, notice, leaving } = useAppState();
@@ -96,7 +86,13 @@ export function AppShell({ children }) {
     ready &&
     (settings.theme === "dark" || (settings.theme === "system" && systemDark));
   const [portal, setPortal] = useState(null);
-  const Theme = ThemeIcon[settings.theme] ?? Sun;
+  // While the theme changes: where the ripple's glowing edge starts, or "fade" where ripples are not available.
+  const [change, setChange] = useState(null);
+  useEffect(() => {
+    if (change !== "fade") return undefined;
+    const timer = setTimeout(() => setChange(null), 800);
+    return () => clearTimeout(timer);
+  }, [change]);
   const transferring =
     step === "transfer" &&
     job &&
@@ -112,65 +108,51 @@ export function AppShell({ children }) {
       <TooltipProvider delayDuration={200}>
         <div
           ref={setPortal}
-          className={`bg-background text-foreground flex min-h-dvh flex-col ${dark ? "dark" : ""}`}
+          className={`bg-background text-foreground relative isolate flex min-h-dvh flex-col ${dark ? "dark" : ""} ${change === "fade" ? "theme-fade" : ""}`}
         >
-          <header className="bg-background/85 sticky top-0 z-30 border-b backdrop-blur">
-            <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-5">
+          <Backdrop />
+          {change && change !== "fade" && (
+            <span
+              aria-hidden
+              className="ring-out"
+              style={{
+                left: change.x,
+                top: change.y,
+                width:
+                  2 *
+                  Math.hypot(
+                    Math.max(change.x, innerWidth - change.x),
+                    Math.max(change.y, innerHeight - change.y),
+                  ),
+                height:
+                  2 *
+                  Math.hypot(
+                    Math.max(change.x, innerWidth - change.x),
+                    Math.max(change.y, innerHeight - change.y),
+                  ),
+              }}
+            />
+          )}
+          <header className="bg-background/60 sticky top-0 z-30 border-b backdrop-blur-xl">
+            <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5">
               <div className="flex items-center gap-3">
                 <button
                   onClick={goHome}
-                  className="font-serif text-xl font-medium tracking-tight"
                   aria-label="FileSync Web, back to the start"
                 >
-                  FileSync
-                  <span className="text-muted-foreground font-normal">
-                    {" "}
-                    Web
-                  </span>
+                  <Wordmark />
                 </button>
                 <RoleChip />
               </div>
               <div className="flex items-center gap-2">
                 <ConnectionChip />
-                {ready && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        aria-label="Appearance"
-                      >
-                        <Theme />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end" className="w-52">
-                      <DropdownMenuLabel>Appearance</DropdownMenuLabel>
-                      <DropdownMenuRadioGroup
-                        value={settings.theme}
-                        onValueChange={(theme) => app.updateSettings({ theme })}
-                      >
-                        <DropdownMenuRadioItem value="light">
-                          Light
-                        </DropdownMenuRadioItem>
-                        <DropdownMenuRadioItem value="dark">
-                          Dark
-                        </DropdownMenuRadioItem>
-                        <DropdownMenuRadioItem value="system">
-                          Match my system
-                        </DropdownMenuRadioItem>
-                      </DropdownMenuRadioGroup>
-                      <DropdownMenuSeparator />
-                      <p className="text-muted-foreground px-2 py-1.5 text-xs">
-                        Stored only in this browser.
-                      </p>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )}
+                {ready && <LocationToggle />}
+                {ready && <ThemeToggle dark={dark} onRipple={setChange} />}
               </div>
             </div>
           </header>
 
-          <main className="mx-auto w-full max-w-6xl flex-1 px-5 py-8 sm:py-10">
+          <main className="relative z-10 mx-auto w-full max-w-6xl flex-1 px-5 py-8 sm:py-10">
             {notice && (
               <Alert className="mb-6">
                 <AlertTitle>Link not opened</AlertTitle>
@@ -191,7 +173,7 @@ export function AppShell({ children }) {
             {children}
           </main>
 
-          <footer className="text-muted-foreground border-t">
+          <footer className="text-muted-foreground relative z-10 border-t">
             <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-5 py-4 text-xs">
               <p>
                 Files go straight between the two browsers, encrypted. Nothing

@@ -363,9 +363,17 @@ describe("invitation link", () => {
   it("keeps the secret out of the meeting place, and gives both sides the same one", async () => {
     const a = await roomTopics(secret);
     const b = await roomTopics(new Uint8Array(secret));
-    expect(a).toEqual(b);
-    expect(a.offer).not.toContain("AQIDBA");
-    expect(a.offer).not.toBe(a.answer);
+    const id = "0011223344556677";
+    expect(a.joinAll).toBe(b.joinAll);
+    expect([a.join(id), a.offer(id), a.answer(id)]).toEqual([
+      b.join(id),
+      b.offer(id),
+      b.answer(id),
+    ]);
+    expect(a.offer(id)).not.toContain("AQIDBA");
+    expect(new Set([a.join(id), a.offer(id), a.answer(id)]).size).toBe(3);
+    expect(a.offer(id)).not.toBe(a.offer("8899aabbccddeeff")); // each receiver has its own
+    expect(a.peerOf(a.join(id))).toBe(id);
   });
   it("encrypts so only the right link (and password) can read it", async () => {
     const key = await deriveKey(secret);

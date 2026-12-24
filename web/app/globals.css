@@ -4,72 +4,100 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
-  FileSync Web theme.
-  Fog and slate, with one harbour blue for progress and a gorse-yellow tag that is only ever used
-  for the words two people read aloud. Moss means checked, madder means something needs attention.
+  FileSync Web theme: the Earth at night, and the same world at dawn.
+  Dark is near-black violet with magenta and violet light, light is a pale lavender sky. Both share the same
+  accents: pink is the sender, cyan is the receiver, green means checked, amber means in flight or waiting.
+  Panels are glass: a tinted, blurred sheet over the glow behind the page.
 */
 :root {
-  --radius: 0.5rem;
-  --background: #e8edef;
-  --foreground: #1d2b33;
-  --card: #f8fafa;
-  --card-foreground: #1d2b33;
-  --popover: #f8fafa;
-  --popover-foreground: #1d2b33;
-  --primary: #0f6d8c;
-  --primary-foreground: #f4fbfd;
-  --secondary: #dbe4e8;
-  --secondary-foreground: #1d2b33;
-  --muted: #dbe4e8;
-  --muted-foreground: #53656f;
-  --accent: #d3e1e7;
-  --accent-foreground: #1d2b33;
-  --destructive: #b4443a;
-  --border: #c5d1d7;
-  --input: #b3c1c9;
-  --ring: #0f6d8c;
-  --tag: #e8c547;
-  --tag-foreground: #2b2410;
-  --verified: #3e7d5a;
-  --attention: #b4443a;
-  --inflight: #d9a62b;
-  --pending: #cdd8de;
+  --radius: 0.75rem;
+  --background: #f6f1ff;
+  --foreground: #1d1236;
+  --card: rgb(255 255 255 / 0.68);
+  --card-foreground: #1d1236;
+  --popover: #ffffff;
+  --popover-foreground: #1d1236;
+  --primary: #a62bc8;
+  --primary-foreground: #ffffff;
+  --secondary: rgb(90 50 170 / 0.08);
+  --secondary-foreground: #1d1236;
+  --muted: rgb(90 50 170 / 0.07);
+  --muted-foreground: #62567f;
+  --accent: rgb(124 58 237 / 0.11);
+  --accent-foreground: #1d1236;
+  --destructive: #d63a5c;
+  --border: rgb(90 50 170 / 0.16);
+  --input: rgb(90 50 170 / 0.26);
+  --ring: #a62bc8;
+  --verified: #15803d;
+  --attention: #d63a5c;
+  --inflight: #b86e0a;
+  --pending: rgb(90 50 170 / 0.12);
+  --sender: #d6247f;
+  --receiver: #0891b2;
+  --packet: #e0359a;
+  --orbit: rgb(110 60 200 / 0.14);
+  --plane: #7c3aed;
+  --chip-bg: rgb(255 255 255 / 0.88);
+  --chip-border: rgb(90 50 170 / 0.22);
+  --globe-dot: #f6c9ff;
+  --globe-glow: #a855f7;
+  --globe-body-a: #6a32b0;
+  --globe-body-b: #2a1252;
+  --glow-1: #a78bfa;
+  --glow-2: #f9a8d4;
+  --glow-3: #67e8f9;
+  --glow-strength: 0.5;
+  --gradient-text: linear-gradient(95deg, #d6247f, #7c3aed 55%, #0891b2);
 }
 
-/* Dark: a warm graphite, not a tinted slate. Cards sit clearly above the page; the blue is soft so it never glares. */
 .dark {
   color-scheme: dark;
-  --background: #151413;
-  --foreground: #efece6;
-  --card: #201f1d;
-  --card-foreground: #efece6;
-  --popover: #272624;
-  --popover-foreground: #efece6;
-  --primary: #8cc4e2;
-  --primary-foreground: #0e1a21;
-  --secondary: #2c2a28;
-  --secondary-foreground: #efece6;
-  --muted: #2c2a28;
-  --muted-foreground: #a8a299;
-  --accent: #35332f;
-  --accent-foreground: #efece6;
-  --destructive: #ee8f83;
-  --border: #38352f;
-  --input: #4a4640;
-  --ring: #8cc4e2;
-  --tag: #e8c547;
-  --tag-foreground: #2b2410;
-  --verified: #88c9a1;
-  --attention: #ee8f83;
-  --inflight: #e8c547;
-  --pending: #2f2d2a;
+  --background: #09050f;
+  --foreground: #f4effd;
+  --card: rgb(30 19 52 / 0.58);
+  --card-foreground: #f4effd;
+  --popover: #1a1030;
+  --popover-foreground: #f4effd;
+  --primary: #e255c8;
+  --primary-foreground: #ffffff;
+  --secondary: rgb(255 255 255 / 0.07);
+  --secondary-foreground: #f4effd;
+  --muted: rgb(255 255 255 / 0.06);
+  --muted-foreground: #a99dc4;
+  --accent: rgb(255 255 255 / 0.1);
+  --accent-foreground: #f4effd;
+  --destructive: #ff6b81;
+  --border: rgb(255 255 255 / 0.11);
+  --input: rgb(255 255 255 / 0.19);
+  --ring: #e879f9;
+  --verified: #4ade80;
+  --attention: #fb7185;
+  --inflight: #fbbf24;
+  --pending: rgb(255 255 255 / 0.1);
+  --sender: #ff5db1;
+  --receiver: #3dd6f5;
+  --packet: #ffffff;
+  --orbit: rgb(255 255 255 / 0.075);
+  --plane: #ffd3ee;
+  --chip-bg: rgb(18 10 32 / 0.74);
+  --chip-border: rgb(255 255 255 / 0.17);
+  --globe-dot: #f0a3ff;
+  --globe-glow: #c026d3;
+  --globe-body-a: #2a1148;
+  --globe-body-b: #0b0516;
+  --glow-1: #7c3aed;
+  --glow-2: #ff4fa3;
+  --glow-3: #22d3ee;
+  --glow-strength: 1;
+  --gradient-text: linear-gradient(95deg, #ff8ac8, #c084fc 50%, #67e8f9);
 }
 
 @theme inline {
   --font-sans: "Hanken Grotesk Variable", ui-sans-serif, system-ui, sans-serif;
   --font-serif:
-    "Newsreader Variable", "Iowan Old Style", "Palatino Linotype", Georgia,
-    serif;
+    "Outfit Variable", "Hanken Grotesk Variable", ui-sans-serif, system-ui,
+    sans-serif;
   --radius-sm: calc(var(--radius) - 2px);
   --radius-md: var(--radius);
   --radius-lg: calc(var(--radius) + 2px);
@@ -92,8 +120,8 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --color-tag: var(--tag);
-  --color-tag-foreground: var(--tag-foreground);
+  --color-sender: var(--sender);
+  --color-receiver: var(--receiver);
   --color-verified: var(--verified);
   --color-attention: var(--attention);
   --color-inflight: var(--inflight);
@@ -126,34 +154,151 @@
   }
 }
 
-/* A raised sheet: the one container style, used sparingly, with a larger radius for the big ones. */
+/* Glass: a tinted, blurred sheet that lets the glow behind the page show through. */
 @utility surface {
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius-xl);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
   box-shadow:
-    0 1px 2px rgb(20 40 50 / 0.05),
-    0 14px 30px -20px rgb(20 40 50 / 0.3);
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 18px 40px -24px rgb(40 10 80 / 0.45);
 }
 
-/* The tag the verification words are printed on: a luggage tag with a punched hole. */
-.tag-shape {
-  background: var(--tag);
-  color: var(--tag-foreground);
-  clip-path: polygon(28px 0, 100% 0, 100% 100%, 28px 100%, 0 50%);
-  padding-left: 2.75rem;
+/* Words in the page's gradient (pink to violet to cyan). */
+@utility text-gradient {
+  background-image: var(--gradient-text);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
-.tag-shape::before {
+
+/* ---- behind everything ---- */
+.backdrop-glow {
+  opacity: var(--glow-strength);
+  background:
+    radial-gradient(
+      62rem 40rem at 88% -12%,
+      color-mix(in oklab, var(--glow-1) 34%, transparent),
+      transparent 62%
+    ),
+    radial-gradient(
+      50rem 34rem at -12% 22%,
+      color-mix(in oklab, var(--glow-2) 22%, transparent),
+      transparent 62%
+    ),
+    radial-gradient(
+      54rem 36rem at 62% 112%,
+      color-mix(in oklab, var(--glow-3) 16%, transparent),
+      transparent 62%
+    );
+}
+.backdrop::after {
   content: "";
   position: absolute;
-  left: 22px;
-  top: 50%;
-  width: 11px;
-  height: 11px;
-  margin-top: -5.5px;
+  inset: 0;
+  background-image:
+    linear-gradient(var(--orbit) 1px, transparent 1px),
+    linear-gradient(90deg, var(--orbit) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse at 50% 40%, black 10%, transparent 72%);
+  -webkit-mask-image: radial-gradient(
+    ellipse at 50% 40%,
+    black 10%,
+    transparent 72%
+  );
+  opacity: 0.6;
+}
+
+/* ---- motion ---- */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes sheen {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+@keyframes ring-out {
+  from {
+    transform: translate(-50%, -50%) scale(0.02);
+    opacity: 0.9;
+  }
+  to {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
+  }
+}
+@keyframes drift {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+/* The moving highlight across a progress bar, so a transfer that is running looks like it is running. */
+.sheen {
+  background-image: linear-gradient(
+    100deg,
+    transparent 30%,
+    rgb(255 255 255 / 0.55) 50%,
+    transparent 70%
+  );
+  background-size: 200% 100%;
+  animation: sheen 1.8s linear infinite;
+}
+.rise {
+  animation: rise 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  animation-delay: calc(var(--i, 0) * 90ms);
+}
+.ring-out {
+  position: fixed;
   border-radius: 9999px;
-  background: var(--background);
-  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.25);
+  pointer-events: none;
+  z-index: 60;
+  border: 2px solid var(--sender);
+  box-shadow:
+    0 0 40px var(--sender),
+    inset 0 0 40px var(--sender);
+  animation: ring-out 1.1s cubic-bezier(0.22, 0.7, 0.2, 1) both;
+}
+
+/* The theme ripple: the browser keeps a picture of the old page and the new one; we grow the new one from the plane. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-old(root) {
+  z-index: 1;
+}
+::view-transition-new(root) {
+  z-index: 2;
+}
+
+/* Where view transitions are not available, colours fade instead. */
+.theme-fade,
+.theme-fade * {
+  transition:
+    background-color 0.6s ease,
+    color 0.6s ease,
+    border-color 0.6s ease,
+    fill 0.6s ease,
+    stroke 0.6s ease !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -161,13 +306,8 @@
   *::before,
   *::after {
     animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
-}
-
-.dark .surface {
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.04),
-    0 18px 36px -22px rgb(0 0 0 / 0.7);
 }

@@ -30,17 +30,29 @@ export function parseInvite(url) {
   return { secret, hasPassword: params.get("p") === "1" };
 }
 
-/** Where the two browsers meet: the same on both sides, and it reveals nothing about the secret. */
+/**
+ * Where the browsers meet: the same for everyone with the link, and it reveals nothing about the secret.
+ * One sender can serve several receivers, so each receiver gets its own three topics (join, offer, answer)
+ * named by a random id it picks, and the sender listens for every join at once.
+ */
 export async function roomTopics(secret) {
   const room = hexOf(
     await sha256(
-      encoder.encode(`filesync-web room v1\n${toBase64Url(secret)}`),
+      encoder.encode(`filesync-web room v2\n${toBase64Url(secret)}`),
     ),
   ).slice(0, 40);
+  const base = `filesync-web/${room}`;
   return {
-    offer: `filesync-web/${room}/offer`,
-    answer: `filesync-web/${room}/answer`,
+    joinAll: `${base}/join/+`,
+    join: (peer) => `${base}/join/${peer}`,
+    offer: (peer) => `${base}/offer/${peer}`,
+    answer: (peer) => `${base}/answer/${peer}`,
+    peerOf: (topic) => topic.slice(topic.lastIndexOf("/") + 1),
   };
+}
+
+export function newPeerId() {
+  return hexOf(crypto.getRandomValues(new Uint8Array(8)));
 }
 
 export async function deriveKey(secret, password = "") {
@@ -86,7 +98,7 @@ export async function deriveKey(secret, password = "") {
   );
 }
 
-/** Encrypts and signs `text`. `kind` ("offer" or "answer") is bound in, so one cannot be passed off as the other. */
+/** Encrypts and signs `text`. `kind` ("join", "offer" or "answer") is bound in, so one cannot be passed off as the other. */
 export async function seal(key, kind, text) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const body = new Uint8Array(

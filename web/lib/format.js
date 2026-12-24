@@ -1,7 +1,7 @@
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
 
 export function formatBytes(bytes, digits) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes < 1) return "0 B";
   const i = Math.min(
     UNITS.length - 1,
     Math.floor(Math.log(bytes) / Math.log(1024)),
@@ -23,7 +23,8 @@ export function formatDuration(seconds) {
   if (m < 60) return `${m} min ${s % 60} s`;
   const h = Math.floor(m / 60);
   if (h < 48) return `${h} h ${m % 60} min`;
-  return `${Math.floor(h / 24)} d ${h % 24} h`;
+  if (h < 24 * 7) return `${Math.floor(h / 24)} d ${h % 24} h`;
+  return "more than a week";
 }
 
 export function formatCount(n) {

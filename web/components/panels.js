@@ -373,34 +373,57 @@ export function EndPanel({ kind }) {
 
 export function LostPanel() {
   const app = useController();
-  const { job, link } = useAppState();
+  const { job, link, role, selectedPeer } = useAppState();
   const snap = job.snapshot;
+  const sending = role === "send";
   return (
     <StepFrame
-      title="Connection lost. Reconnecting…"
+      title={
+        sending
+          ? "This connection dropped. Waiting for them to come back."
+          : "Connection lost. Reconnecting…"
+      }
       intro={
         snap
-          ? `Nothing is lost: ${formatCount(snap.counts.done)} files are done and ${formatBytes(snap.bytesDone)} are saved. Both pages are reconnecting by themselves through the same link, so nobody needs to send a new one.`
-          : "Nothing was lost. Both pages are reconnecting by themselves through the same link, so nobody needs to send a new one."
+          ? `Nothing is lost: ${formatCount(snap.counts.done)} files are done and ${formatBytes(snap.bytesDone)} are saved. ${sending ? "Their page reconnects by itself through the same link, and only what is missing is sent." : "This page is reconnecting by itself through the same link, so nobody needs to send a new one."}`
+          : "Nothing was lost. This page is reconnecting by itself through the same link, so nobody needs to send a new one."
       }
     >
       <p className="flex items-center gap-2 font-medium" role="status">
         <Loader2 className="animate-spin" size={18} />
-        {link.stage || "Reconnecting…"}
+        {sending
+          ? "Waiting for them to open the link again."
+          : link.stage || "Reconnecting…"}
       </p>
       <div className="flex items-center gap-3">
-        <Button size="lg" variant="outline" onClick={() => app.retryNow()}>
-          <PlugZap />
-          Try again now
-        </Button>
-        <Button size="lg" variant="ghost" onClick={() => app.stopTransfer()}>
-          Give up
-        </Button>
+        {sending ? (
+          <Button
+            size="lg"
+            variant="ghost"
+            onClick={() => selectedPeer && app.removePeer(selectedPeer)}
+          >
+            Stop waiting for them
+          </Button>
+        ) : (
+          <>
+            <Button size="lg" variant="outline" onClick={() => app.retryNow()}>
+              <PlugZap />
+              Try again now
+            </Button>
+            <Button
+              size="lg"
+              variant="ghost"
+              onClick={() => app.stopTransfer()}
+            >
+              Give up
+            </Button>
+          </>
+        )}
       </div>
       <p className="text-muted-foreground max-w-prose text-sm">
-        Keep this page open on both sides: closing it forgets where the transfer
-        was. If the page is closed, open the link again (or start a new transfer
-        into the same folder) and finished files will be skipped.
+        Keep this page open: closing it forgets where the transfer was. If the
+        page is closed, open the link again (or start a new transfer into the
+        same folder) and finished files will be skipped.
       </p>
     </StepFrame>
   );

@@ -233,9 +233,11 @@ export function Dashboard() {
               className="bg-pending mb-1.5 h-4 flex-1 overflow-hidden rounded-full"
             >
               <div
-                className="bg-primary h-full rounded-full transition-[width] duration-300"
+                className="h-full overflow-hidden rounded-full bg-linear-to-r from-[#ff4fa3] via-[#c13dd9] to-[#3dd6f5] transition-[width] duration-300"
                 style={{ width: `${pct}%` }}
-              />
+              >
+                {pct < 100 && <div className="sheen h-full w-full" />}
+              </div>
             </div>
           </div>
           <PieceMap

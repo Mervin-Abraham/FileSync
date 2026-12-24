@@ -1,9 +1,10 @@
 "use client";
 
-import { FileUp, FolderOpen, Link2, Loader2 } from "lucide-react";
+import { FileUp, FolderOpen, Link2, Loader2, MapPin } from "lucide-react";
 import { useState } from "react";
 import { ConnectNet } from "@/components/connect-net";
 import { CopyField } from "@/components/copy-field";
+import { PeersPanel, StageGlobe } from "@/components/stage";
 import { ErrorNote, StepFrame } from "@/components/step-frame";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -129,7 +130,7 @@ export function PickStep() {
 
 export function ReadyStep() {
   const app = useController();
-  const { source, busy, error } = useAppState();
+  const { source, busy, error, settings } = useAppState();
   const [needPassword, setNeedPassword] = useState(false);
   const [password, setPassword] = useState("");
   const missing = needPassword && password.length < 4;
@@ -137,7 +138,7 @@ export function ReadyStep() {
     <StepFrame
       back
       title="Ready to send"
-      intro="Check this is what you meant to send, then create a link for the other person."
+      intro="Check this is what you meant to send, then create a link. You can give the same link to as many people as you like."
     >
       <div className="space-y-1 border-y py-5">
         <p className="font-serif text-3xl font-medium">
@@ -181,6 +182,35 @@ export function ReadyStep() {
             autoComplete="off"
           />
         )}
+        <label className="flex items-start gap-3 text-sm">
+          <Switch
+            checked={settings.requireApproval}
+            onCheckedChange={(v) => app.setRequireApproval(v)}
+            className="mt-0.5"
+          />
+          <span>
+            Let each person in by hand
+            <span className="text-muted-foreground block">
+              Nothing is sent, and no connection is made, until you press Let in
+              for that person.
+            </span>
+          </span>
+        </label>
+        <label className="flex items-start gap-3 text-sm">
+          <Switch
+            checked={settings.shareLocation}
+            onCheckedChange={(v) => app.updateSettings({ shareLocation: v })}
+            className="mt-0.5"
+          />
+          <span>
+            Show roughly where I am
+            <span className="text-muted-foreground block">
+              People who connect see the main city of your time zone on the
+              globe, and you see theirs. It is sent only to them, over the
+              encrypted connection, never to a server.
+            </span>
+          </span>
+        </label>
       </div>
       <ErrorNote message={error} />
       <div className="flex flex-wrap gap-3">
@@ -201,50 +231,58 @@ export function ReadyStep() {
 }
 
 export function LinkStep() {
-  const { link, error, job } = useAppState();
-  const reconnecting = job?.snapshot && job.phase === "lost";
+  const { link, error, place } = useAppState();
   const withPassword = link.url.includes("&p=1");
   return (
     <StepFrame
       back
-      title={reconnecting ? "Reconnect to continue" : "Send them this link"}
-      intro={
-        reconnecting
-          ? `Your progress is kept (${job.snapshot.counts.done.toLocaleString("en")} files are done). Send the new link; only what is missing will be sent.`
-          : "When they open it, the transfer starts by itself. Nothing to paste back."
-      }
+      wide
+      title="Send them this link"
+      intro="When someone opens it, they start receiving by themselves. Nothing to paste back, and you can give the same link to as many people as you like."
     >
-      <CopyField
-        label="Link"
-        value={link.url}
-        qrLabel="QR code for the link"
-        share={{
-          subject: "Files for you",
-          intro: "Open this link in Chrome or Edge to receive my files:",
-        }}
-      />
-      <p
-        className="text-muted-foreground flex items-center gap-2 text-sm"
-        role="status"
-      >
-        <Loader2 className="animate-spin" size={16} />
-        Waiting for them to open it. Keep this page open.
-      </p>
-      <ul className="text-muted-foreground max-w-prose list-disc space-y-1.5 pl-5 text-sm">
-        {withPassword && (
-          <li>They will be asked for the password you chose.</li>
-        )}
-        <li>
-          {withPassword
-            ? "Only someone with both the link and the password can receive the files. Send the password a different way from the link."
-            : "No password is set, so whoever opens this link first receives the files. For anything private, go back and ask for a password, and send it a different way from the link."}
-        </li>
-        <li>
-          The part after the # sign never leaves your browser. It is the key
-          that keeps the connection private.
-        </li>
-      </ul>
-      <ErrorNote message={error} />
+      <div className="grid items-center gap-8 lg:grid-cols-[1.1fr_1fr]">
+        <div className="space-y-6">
+          <CopyField
+            label="Link"
+            value={link.url}
+            qrLabel="QR code for the link"
+            share={{
+              subject: "Files for you",
+              intro: "Open this link in Chrome or Edge to receive my files:",
+            }}
+          />
+          <p
+            className="text-muted-foreground flex items-center gap-2 text-sm"
+            role="status"
+          >
+            <Loader2 className="animate-spin" size={16} />
+            Waiting for someone to open it. Keep this page open.
+          </p>
+          <PeersPanel invite={false} />
+          <ul className="text-muted-foreground max-w-prose list-disc space-y-1.5 pl-5 text-sm">
+            {withPassword && (
+              <li>They will be asked for the password you chose.</li>
+            )}
+            <li>
+              {withPassword
+                ? "Only someone with both the link and the password can receive the files. Send the password a different way from the link."
+                : "No password is set, so anyone who opens this link can receive the files. For anything private, go back and ask for a password, and send it a different way from the link."}
+            </li>
+            <li>
+              The part after the # sign never leaves your browser. It is the key
+              that keeps the connection private.
+            </li>
+            <li className="flex items-start gap-1.5 list-none -ml-5">
+              <MapPin size={14} className="mt-0.5 shrink-0" aria-hidden />
+              {place
+                ? `People who connect see ${place.city} on the globe: the main city of your time zone, not your address.`
+                : "Your location is hidden. People who connect do not see where you are."}
+            </li>
+          </ul>
+          <ErrorNote message={error} />
+        </div>
+        <StageGlobe pinging className="mx-auto w-full max-w-[520px]" />
+      </div>
     </StepFrame>
   );
 }
@@ -268,6 +306,7 @@ export function ConnectingStep() {
         block direct connections. Try another network, or a phone hotspot.
       </p>
       <ConnectNet />
+      <StageGlobe pinging className="mx-auto w-full max-w-[420px]" />
     </StepFrame>
   );
 }

@@ -7,6 +7,17 @@ import { MqttClient } from "./mqtt";
 
 const RETRY_MS = 3000;
 
+/** True when `topic` fits `filter`, where a "+" in the filter stands for any one part (as MQTT defines it). */
+export function matchesTopic(filter, topic) {
+  if (!filter.includes("+")) return filter === topic;
+  const want = filter.split("/");
+  const have = topic.split("/");
+  return (
+    want.length === have.length &&
+    want.every((part, i) => part === "+" || part === have[i])
+  );
+}
+
 export class Mailbox {
   /** `connect(url)` resolves to a client; replaced in tests. */
   constructor({
@@ -59,7 +70,10 @@ export class Mailbox {
     const key = `${topic}\n${value}`;
     if (this.seen.has(key)) return;
     this.seen.add(key);
-    this.listeners.get(topic)?.forEach((callback) => callback(value));
+    for (const [filter, callbacks] of this.listeners) {
+      if (matchesTopic(filter, topic))
+        callbacks.forEach((callback) => callback(value, topic));
+    }
   }
 
   /** Resolves when at least one broker is connected, or rejects after `timeoutMs`. */
@@ -94,7 +108,7 @@ export class Mailbox {
     this.clients.forEach((client) => client.publish(topic, "", true));
   }
 
-  /** Calls `callback(text)` for each new message in the topic, including one left earlier. Returns a stop function. */
+  /** Calls `callback(text, topic)` for each new message in the topic (a "+" matches any one part), including one left earlier. Returns a stop function. */
   listen(topic, callback) {
     let set = this.listeners.get(topic);
     if (!set) {
