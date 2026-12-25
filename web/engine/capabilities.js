@@ -1,8 +1,10 @@
 // What this browser can do, decided when the page opens.
-//   full  - can receive any size: streams each file to the downloads folder (service worker), or saves into a chosen folder
+//   full  - can receive any size: keeps pieces safe while a file arrives and then saves it to the downloads
+//           (private storage + service worker), or streams it straight there, or saves into a chosen folder
 //   basic - other computer browsers: send folders and files, receive small transfers as downloads held in memory
 //   phone - phones and tablets without streaming: send files picked by hand, receive small transfers only
 
+import { canStage } from "./staging";
 import { canStream } from "./stream-download";
 
 export function detectCapabilities(win = globalThis) {
@@ -26,6 +28,8 @@ export function detectCapabilities(win = globalThis) {
   const windows = /Windows/i.test(nav.platform ?? "") || /Windows/i.test(ua);
   const mac = /Mac/i.test(nav.platform ?? "") && !mobile;
   const streaming = canStream(win, framed);
+  // Safe storage needs somewhere to hand the finished file to, so it goes with streaming.
+  const staging = streaming && canStage(win);
   let tier = "basic";
   if (streaming || canPickFolder) tier = "full";
   else if (mobile) tier = "phone";
@@ -33,6 +37,7 @@ export function detectCapabilities(win = globalThis) {
     tier,
     canPickFolder,
     canStream: streaming,
+    canStage: staging,
     webRtc,
     compression,
     framed,
@@ -45,7 +50,7 @@ export function detectCapabilities(win = globalThis) {
 }
 
 export const TIER_TEXT = {
-  full: "Your browser saves received files straight to your downloads as they arrive, so a transfer of any size works.",
+  full: "Your browser keeps received pieces safe while each file arrives and saves it to your downloads once it is complete and checked, so a transfer of any size works and can carry on after the page is closed.",
   basic:
     "Your browser can send folders, but it can only receive small transfers. Use Chrome, Edge or Firefox on a computer to receive a large transfer.",
   phone:

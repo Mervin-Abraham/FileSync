@@ -2,16 +2,21 @@
 // Nothing here is secret. Nothing sensitive is ever stored in the browser.
 export const APP_NAME = "FileSync Web";
 export const APP_VERSION = "1.0.0";
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 const KIB = 1024;
 const MIB = 1024 * KIB;
 const GIB = 1024 * MIB;
-// Public STUN servers only help the two browsers find each other (they see IP addresses, never
-// content). There is no TURN relay: a strict network that blocks direct connections will fail.
+// Public STUN servers only help the two browsers find each other (they see IP addresses, never content).
 export const STUN_URLS = [
   "stun:stun.l.google.com:19302",
   "stun:stun.cloudflare.com:3478",
 ];
+// When two browsers cannot reach each other directly (a strict firewall, a carrier network), the data goes
+// through a Cloudflare TURN relay instead. It only ever sees sealed bytes it cannot read. The address of the
+// small Worker that hands out short-lived relay logins (see relay/) is given when the site is built, in
+// NEXT_PUBLIC_RELAY_URL. Left empty (a local build, another host) the app carries on with STUN alone.
+export const RELAY_URL = (process.env.NEXT_PUBLIC_RELAY_URL ?? "").trim();
+export const TURN_FETCH_TIMEOUT_MS = 4000;
 // A piece is the unit that is hashed, acknowledged and re-sent. Bigger pieces mean fewer
 // acknowledgements; smaller pieces mean less to re-send after a corrupted piece.
 export const PIECE_BYTES = 4 * MIB;
@@ -62,7 +67,8 @@ export const MAX_NAME_BYTES = 255;
 // downloaded, so they are limited to small transfers.
 export const LITE_MAX_TOTAL_BYTES = 2 * GIB;
 export const LITE_MAX_FILE_BYTES = 2 * GIB;
-export const LINK_SECRET_BYTES = 16;
+// 256 bits: long enough that even a quantum computer's best search (which halves the strength of a secret) leaves 128.
+export const LINK_SECRET_BYTES = 32;
 export const SETTINGS_KEY = "filesync-web/settings";
 
 // The relay: public MQTT brokers (over secure WebSocket) used as a mailbox for the encrypted connection

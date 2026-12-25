@@ -61,7 +61,7 @@ describe("framing", () => {
 describe("encoded connection details", () => {
   const offer = { type: "offer", sdp: SDP("AA:BB") };
   it("round trips an offer with its secret and an answer without one", async () => {
-    const secret = Uint8Array.from({ length: 16 }, (_, i) => i);
+    const secret = Uint8Array.from({ length: 32 }, (_, i) => i);
     const a = await decodeSignal(await encodeSignal(offer, secret));
     expect(a.desc).toEqual(offer);
     expect([...a.secret]).toEqual([...secret]);
@@ -71,7 +71,7 @@ describe("encoded connection details", () => {
     expect(b.secret).toBeNull();
   });
   it("ignores spaces and line breaks added when pasting", async () => {
-    const blob = await encodeSignal(offer, new Uint8Array(16));
+    const blob = await encodeSignal(offer, new Uint8Array(32));
     const wrapped = blob.match(/.{1,40}/g).join("\n  ");
     expect((await decodeSignal(wrapped)).desc).toEqual(offer);
   });
@@ -340,7 +340,7 @@ describe("piece ribbon", () => {
 });
 
 describe("invitation link", () => {
-  const secret = new Uint8Array(16).map((_, i) => i + 1);
+  const secret = new Uint8Array(32).map((_, i) => i + 1);
   it("builds and parses, with or without a password flag", () => {
     expect(
       parseInvite(buildInvite("https://x.test/app/", secret, false)),
@@ -348,6 +348,13 @@ describe("invitation link", () => {
     expect(
       parseInvite(buildInvite("https://x.test/app/#old", secret, true)),
     ).toEqual({ secret, hasPassword: true });
+  });
+  it("tells the person when a link comes from the older, shorter-secret version", () => {
+    expect(() =>
+      parseInvite(
+        buildInvite("https://x.test/app/", new Uint8Array(16), false),
+      ),
+    ).toThrow("older version");
   });
   it("explains a link that is not an invitation or is cut short", () => {
     expect(() => parseInvite("https://x.test/app/")).toThrow(

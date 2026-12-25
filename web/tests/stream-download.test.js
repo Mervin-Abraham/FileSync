@@ -159,8 +159,9 @@ describe("saving as streamed downloads", () => {
         Buffer.from(await f.read(0, f.size)),
       );
     }
-    // The date manifest comes too; and no file was held back, aborted or left open.
-    expect([...got.keys()].some((n) => n.endsWith(MANIFEST_NAME))).toBe(true);
+    // No extra download for the date manifest, and no file was held back, aborted or left open.
+    expect([...got.keys()].some((n) => n.endsWith(MANIFEST_NAME))).toBe(false);
+    expect(got.size).toBe(files.length);
     expect([...worker.files.values()].every((f) => f.ended && !f.aborted)).toBe(
       true,
     );

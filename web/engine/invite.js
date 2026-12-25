@@ -25,6 +25,10 @@ export function parseInvite(url) {
   } catch {
     throw new SignalError("That link is damaged or cut short");
   }
+  if (secret.length === 16)
+    throw new SignalError(
+      "That link was made by an older version of FileSync Web. Ask the sender to make a new one",
+    );
   if (secret.length !== LINK_SECRET_BYTES)
     throw new SignalError("That link is damaged or cut short");
   return { secret, hasPassword: params.get("p") === "1" };
@@ -38,7 +42,7 @@ export function parseInvite(url) {
 export async function roomTopics(secret) {
   const room = hexOf(
     await sha256(
-      encoder.encode(`filesync-web room v2\n${toBase64Url(secret)}`),
+      encoder.encode(`filesync-web room v3\n${toBase64Url(secret)}`),
     ),
   ).slice(0, 40);
   const base = `filesync-web/${room}`;
@@ -56,6 +60,15 @@ export function newPeerId() {
 }
 
 export async function deriveKey(secret, password = "") {
+  return (await deriveKeys(secret, password)).key;
+}
+
+/**
+ * Two things from the link secret (and the password, if there is one): the key that seals what is left on
+ * the relay, and a separate 32-byte secret that the post-quantum handshake mixes in so only the holder of the
+ * link can complete it. They come from different labels, so one reveals nothing about the other.
+ */
+export async function deriveKeys(secret, password = "") {
   let material = secret;
   if (password) {
     const passwordKey = await crypto.subtle.importKey(
@@ -83,8 +96,9 @@ export async function deriveKey(secret, password = "") {
   }
   const base = await crypto.subtle.importKey("raw", material, "HKDF", false, [
     "deriveKey",
+    "deriveBits",
   ]);
-  return crypto.subtle.deriveKey(
+  const key = await crypto.subtle.deriveKey(
     {
       name: "HKDF",
       hash: "SHA-256",
@@ -96,6 +110,19 @@ export async function deriveKey(secret, password = "") {
     false,
     ["encrypt", "decrypt"],
   );
+  const channelSecret = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(0),
+        info: encoder.encode("filesync-web channel v2"),
+      },
+      base,
+      256,
+    ),
+  );
+  return { key, channelSecret };
 }
 
 /** Encrypts and signs `text`. `kind` ("join", "offer" or "answer") is bound in, so one cannot be passed off as the other. */

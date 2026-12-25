@@ -48,6 +48,7 @@ export class SenderHub {
    * @param {object} options
    * @param {Uint8Array} options.secret the link's secret (it is also inside every offer)
    * @param {CryptoKey} options.key the key made from the secret and the password
+   * @param {Uint8Array} options.channelSecret what the post-quantum handshake mixes in (also from the secret and password)
    * @param {object} options.topics from roomTopics()
    * @param {import("./mailbox").Mailbox} options.mailbox
    * @param {{files: object[], root: string, tier: string}} options.source
@@ -56,6 +57,7 @@ export class SenderHub {
   constructor({
     secret,
     key,
+    channelSecret,
     topics,
     mailbox,
     source,
@@ -70,6 +72,7 @@ export class SenderHub {
     Object.assign(this, {
       secret,
       key,
+      channelSecret,
       topics,
       mailbox,
       source,
@@ -228,6 +231,7 @@ export class SenderHub {
     peer.error = "";
     this.onChange();
     const link = this.createLink();
+    link.channelSecret = this.channelSecret;
     peer.pending = link;
     link.subscribe((state) => this.onLinkState(peer, link, state, attempt));
     try {

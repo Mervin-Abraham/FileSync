@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RELAY_BROKERS } from "../engine/config.js";
+import { RELAY_BROKERS, RELAY_URL } from "../engine/config.js";
 
 const OUT = fileURLToPath(new URL("../out", import.meta.url));
 
@@ -25,8 +25,8 @@ function buildPolicy(hashes, extra = []) {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self'",
-    // The relay brokers: the only other place the page talks to, and only to leave and fetch encrypted connection details.
-    `connect-src 'self' ${RELAY_BROKERS.map((url) => new URL(url).origin).join(" ")}`,
+    // The relay brokers (to leave and fetch encrypted connection details) and, if set, the Worker that gives out relay logins.
+    `connect-src ${["'self'", ...RELAY_BROKERS.map((url) => new URL(url).origin), ...(RELAY_URL ? [new URL(RELAY_URL).origin] : [])].join(" ")}`,
     "manifest-src 'self'",
     // The service worker that streams received files to disk, and the hidden frames that start each download.
     "worker-src 'self'",

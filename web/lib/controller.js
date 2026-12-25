@@ -18,12 +18,14 @@ import {
 } from "@/engine/fs";
 import { BAD_KEY, SenderHub } from "@/engine/hub";
 import { localPlace } from "@/engine/places";
+import { StagedDestination } from "@/engine/staging";
+import { zipped } from "@/engine/zip-source";
 import { StreamDestination } from "@/engine/stream-download";
 import { ReceiverJob } from "@/engine/receiver";
 import { ReceiverLink } from "@/engine/session";
 import {
   buildInvite,
-  deriveKey,
+  deriveKeys,
   newPeerId,
   open,
   parseInvite,
@@ -87,6 +89,7 @@ const INITIAL = {
   role: null, // "send" | "receive"
   notice: "", // a message shown above any screen, until dismissed
   leaving: false, // asking whether to leave a screen that has something running
+  sendAsZip: false, // sender: send the chosen files as one zip file
   step: "home", // home, pick, ready, link, connecting, join, password, transfer, noconnect
   busy: false,
   error: "",
@@ -452,6 +455,7 @@ export class AppController {
     const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
     this.set({
       step: "ready",
+      sendAsZip: false,
       source: { root, fileCount: files.length, totalBytes, hadManifest },
     });
   }
@@ -465,8 +469,8 @@ export class AppController {
       this.hub = null;
       this.closeRelay();
       const secret = crypto.getRandomValues(new Uint8Array(LINK_SECRET_BYTES));
-      const [key, topics] = await Promise.all([
-        deriveKey(secret, password),
+      const [{ key, channelSecret }, topics] = await Promise.all([
+        deriveKeys(secret, password),
         roomTopics(secret),
       ]);
       const mailbox = new Mailbox();
@@ -478,9 +482,11 @@ export class AppController {
       const hub = new SenderHub({
         secret,
         key,
+        channelSecret,
         topics,
         mailbox,
-        source: this.source,
+        // One zip is made from the chosen files only now, so changing the choice on the previous screen costs nothing.
+        source: this.state.sendAsZip ? zipped(this.source) : this.source,
         place,
         requireApproval: settings.requireApproval,
         onChange: () => this.onHubChange(),
@@ -555,6 +561,10 @@ export class AppController {
   }
 
   /** Sender: let each new receiver in by hand (or not). Takes effect for the next one to open the link. */
+  setSendAsZip(on) {
+    this.set({ sendAsZip: Boolean(on) });
+  }
+
   setRequireApproval(required) {
     this.updateSettings({ requireApproval: required });
     if (this.hub) this.hub.requireApproval = required;
@@ -599,8 +609,8 @@ export class AppController {
       const generation = ++this.linkGeneration;
       this.link = link;
       link.subscribe((state) => this.onLinkState(link, generation, state));
-      const [key, topics] = await Promise.all([
-        deriveKey(invite.secret, password),
+      const [{ key, channelSecret }, topics] = await Promise.all([
+        deriveKeys(invite.secret, password),
         roomTopics(invite.secret),
       ]);
       const mailbox = new Mailbox();
@@ -610,6 +620,7 @@ export class AppController {
       this.session = {
         secret: invite.secret,
         key,
+        channelSecret,
         topics,
         peerId: this.peerId,
         lastOffer: null,
@@ -742,6 +753,7 @@ export class AppController {
 
   /** Receiver: take the sender's offer and leave the answer where it is looked for. */
   async answerOffer(link, mailbox, session, offer) {
+    link.channelSecret = session.channelSecret;
     const answer = await link.acceptOffer(offer.blob);
     if (!link.secret.every((byte, i) => byte === session.secret[i]))
       throw new Error(
@@ -772,26 +784,41 @@ export class AppController {
   }
 
   /**
-   * The receiver chose to start. How it is saved: "stream" (each file goes to the browser's downloads as it
-   * arrives, any size, nothing to allow), "folder" (a chosen folder, Chrome and Edge ask permission) or "blobs"
-   * (small transfers held in memory with a Save link each, for browsers that can do neither).
+   * The receiver chose to start. How it is saved: "staged" (pieces are kept safe in the browser's private storage,
+   * each file goes to the downloads once complete and checked, and a closed page can carry on later), "stream"
+   * (each file goes to the downloads as it arrives: no space needed, but no resume), "folder" (a chosen folder,
+   * Chrome and Edge ask permission) or "blobs" (small transfers held in memory with a Save link each, for
+   * browsers that can do none of those).
    */
   async acceptTransfer({ mode } = {}) {
     const job = this.job;
     const { caps } = this.state;
     const how =
       mode ??
-      (caps.canStream ? "stream" : caps.canPickFolder ? "folder" : "blobs");
+      (caps.canStage
+        ? "staged"
+        : caps.canStream
+          ? "stream"
+          : caps.canPickFolder
+            ? "folder"
+            : "blobs");
     try {
       let dest;
       if (how === "folder") {
         dest = await FolderDestination.pick();
-      } else if (how === "stream") {
-        dest = new StreamDestination({
+      } else if (how === "stream" || how === "staged") {
+        const out = new StreamDestination({
           onFrames: (frames) => this.set({ frames }),
         });
+        dest =
+          how === "staged"
+            ? new StagedDestination({
+                out,
+                onChange: () => this.queueRefresh(),
+              })
+            : out;
         this.downloads = dest;
-        await dest.register().catch(() => {
+        await out.register().catch(() => {
           throw new Error(
             "This browser would not set up downloads for this page. Try saving into a folder instead, or use another browser.",
           );

@@ -37,6 +37,7 @@ import {
 } from "./manifest";
 import { planDestinationPaths, sanitizePath, withSuffix } from "./paths";
 import { Progress, STATUS } from "./progress";
+import { planKeyOf } from "./staging";
 import { ConnectionLostError } from "./sender";
 
 const SCAN_CONCURRENCY = 32;
@@ -351,8 +352,11 @@ export class ReceiverJob {
           reason: list.join("; "),
         });
     });
+    const key = await planKeyOf(root, incoming.files);
     this.review = {
       root,
+      key,
+      largestBytes: incoming.files.reduce((m, f) => Math.max(m, f.size), 0),
       fileCount: incoming.fileCount,
       totalBytes: incoming.totalBytes,
       issues,
@@ -360,7 +364,7 @@ export class ReceiverJob {
       problems,
       sample: incoming.files.slice(0, 8).map((f) => f.path),
     };
-    this.pending = { incoming, final, root };
+    this.pending = { incoming, final, root, key };
     if (problems.length) {
       await run.control.send({ t: "reject", reason: problems[0] });
       this.error = new Error(problems[0]);
@@ -379,7 +383,7 @@ export class ReceiverJob {
     this.overwrite = overwrite;
     this.setPhase("scanning");
     try {
-      const { incoming, final, root } = pending;
+      const { incoming, final, root, key } = pending;
       this.root = root;
       this.entries = incoming.files;
       this.finals = final;
@@ -397,6 +401,15 @@ export class ReceiverJob {
         fileCount: incoming.fileCount,
         totalBytes: incoming.totalBytes,
       };
+      // A destination that can keep progress safe (see staging.js) is told which transfer this is, by what the
+      // files are rather than by who sends them, so the same files from a new link continue where they stopped.
+      if (dest.begin)
+        await dest.begin({
+          key,
+          root,
+          fileCount: incoming.fileCount,
+          totalBytes: incoming.totalBytes,
+        });
       const text = await dest.readText(RECORD_NAME);
       try {
         const parsed = text ? JSON.parse(text) : null;
@@ -406,6 +419,7 @@ export class ReceiverJob {
         this.record = { version: 1, files: {} };
       }
       await this.classifyFiles(run);
+      await this.restorePartials(run);
       await this.sendAccept(run);
     } catch (error) {
       this.failRun(run, error);
@@ -459,6 +473,30 @@ export class ReceiverJob {
       }
     };
     await Promise.all(Array.from({ length: SCAN_CONCURRENCY }, worker));
+  }
+
+  /** Pieces kept from an earlier visit count as received: the sender is told and skips them. */
+  async restorePartials(run) {
+    if (!this.dest.partialPieces) return;
+    let restored = 0;
+    for (let i = 0; i < this.entries.length && !run.dead; i++) {
+      const path = this.finals[i];
+      if (path === null || this.progress.status[i] !== STATUS.WAITING) continue;
+      const size = this.entries[i].size;
+      const found = await this.dest.partialPieces(path, size);
+      if (!found.length) continue;
+      const st = this.stateOf(i);
+      for (const { piece, hash } of found) {
+        st.verified.add(piece);
+        st.hashes[piece] = hash;
+        this.progress.pieceVerified(i, piece, pieceLength(size, piece));
+      }
+      restored += found.length;
+    }
+    if (restored)
+      this.progress.log(
+        `Found ${restored.toLocaleString()} pieces from an earlier visit, carrying on from there`,
+      );
   }
 
   async sendAccept(run) {
@@ -583,7 +621,7 @@ export class ReceiverJob {
       if (!st.writerPromise)
         st.writerPromise = this.dest.open(this.finals[file], size);
       const writer = await st.writerPromise;
-      await writer.write(piece * PIECE_BYTES, bytes);
+      await writer.write(piece * PIECE_BYTES, bytes, hash);
     });
     await st.chain;
     st.hashes[piece] = hash;
@@ -654,7 +692,8 @@ export class ReceiverJob {
         run.control.send({ t: "file-nack", file }).catch(() => undefined);
         return;
       }
-      if (n === 0) st.writerPromise = this.dest.open(this.finals[file], size);
+      // Nothing was written this time round for an empty file, or for one whose pieces were all kept from before.
+      st.writerPromise ??= this.dest.open(this.finals[file], size);
       const writer = await st.writerPromise;
       st.writerPromise = null;
       await writer.close();

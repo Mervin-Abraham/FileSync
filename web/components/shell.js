@@ -36,7 +36,11 @@ function ConnectionChip() {
   return (
     <span
       className="bg-card hidden items-center gap-1.5 rounded-full border px-3 py-1 text-sm sm:flex"
-      title="How the data travels between the two browsers"
+      title={
+        link.type === "relayed"
+          ? "The two browsers could not reach each other directly, so the data passes through a Cloudflare relay. It cannot read it: everything is sealed end to end with AES-256 under keys from an X25519 + ML-KEM-768 exchange (quantum-resistant)."
+          : "The data goes straight between the two browsers, sealed end to end with AES-256 under keys from an X25519 + ML-KEM-768 exchange (quantum-resistant)."
+      }
     >
       {direct ? (
         <ShieldCheck size={15} className="text-verified" />
@@ -44,10 +48,10 @@ function ConnectionChip() {
         <Waypoints size={15} className="text-inflight" />
       )}
       {link.type === "direct"
-        ? "Direct, encrypted"
+        ? "Direct, quantum-resistant"
         : link.type === "relayed"
-          ? "Relayed, encrypted"
-          : "Encrypted"}
+          ? "Relayed, quantum-resistant"
+          : "Quantum-resistant"}
     </span>
   );
 }

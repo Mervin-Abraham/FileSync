@@ -130,7 +130,7 @@ export function PickStep() {
 
 export function ReadyStep() {
   const app = useController();
-  const { source, busy, error, settings } = useAppState();
+  const { source, busy, error, settings, sendAsZip } = useAppState();
   const [needPassword, setNeedPassword] = useState(false);
   const [password, setPassword] = useState("");
   const missing = needPassword && password.length < 4;
@@ -158,6 +158,25 @@ export function ReadyStep() {
         )}
       </div>
       <div className="max-w-md space-y-3">
+        {source.fileCount > 1 && (
+          <label className="flex items-start gap-3 text-sm">
+            <Switch
+              checked={sendAsZip}
+              onCheckedChange={(on) => app.setSendAsZip(on)}
+              className="mt-0.5"
+            />
+            <span>
+              Send as one zip file
+              <span className="text-muted-foreground block">
+                {source.fileCount > 50
+                  ? "With this many files, one zip is easier on the other side: a single download, no browser question about saving many files, and it carries on from where it stopped if the page is closed. "
+                  : "The other person gets a single zip instead of separate files. "}
+                Each file is read once first to make its checksum, so sending
+                starts a little later.
+              </span>
+            </span>
+          </label>
+        )}
         <label className="flex items-start gap-3 text-sm">
           <Switch
             checked={needPassword}

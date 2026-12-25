@@ -11,6 +11,8 @@ import {
   LINK_SECRET_BYTES,
   STUN_URLS,
 } from "./config";
+import { loadIceServers } from "./ice";
+import { secureConnection } from "./secure-channel";
 import { decodeSignal, encodeSignal, SignalError } from "./signal";
 
 function newPeerConnection() {
@@ -32,11 +34,11 @@ function openChannels(pc) {
   );
   [control, ...data].forEach((channel) => {
     channel.binaryType = "arraybuffer";
+    // The other side may be ready a moment before this one is. Keep what it says until the handshake
+    // and then the transfer job take over, so nothing is lost in between (see seal.js and Control).
+    channel.earlyMessages = [];
+    channel.onmessage = (event) => channel.earlyMessages?.push(event);
   });
-  // The other side may be ready a moment before this one is. Keep what it says on the control channel
-  // until the transfer job takes over, so nothing is lost in between (see Control).
-  control.earlyMessages = [];
-  control.onmessage = (event) => control.earlyMessages?.push(event);
   return { control, data };
 }
 
@@ -109,6 +111,9 @@ class Link {
     this.state = "new"; // new, waiting-reply, connecting, open, lost, closed
     this.listeners = new Set();
     this.secret = null;
+    // What the post-quantum handshake mixes in: made from the link secret and the password (see invite.js).
+    this.channelSecret = null;
+    this.secured = null;
     this.offerSdp = "";
     this.answerSdp = "";
     this.restartTimer = null;
@@ -127,11 +132,17 @@ class Link {
 
   /** What the sender and receiver jobs attach to. */
   get conn() {
-    return {
-      control: this.channels.control,
-      data: this.channels.data,
-      link: this,
-    };
+    const channels = this.secured ?? this.channels;
+    return { control: channels.control, data: channels.data, link: this };
+  }
+
+  /** Add the relay servers (when the site has them) to this connection's settings. */
+  async useRelay() {
+    try {
+      this.pc.setConfiguration({ iceServers: await loadIceServers() });
+    } catch {
+      /* the connection keeps the STUN servers it started with */
+    }
   }
 
   subscribe(listener) {
@@ -162,6 +173,16 @@ class Link {
 
   async opened() {
     await allOpen([this.channels.control, ...this.channels.data]);
+    try {
+      // Nothing is said on any channel until both ends have agreed sealing keys (see seal.js).
+      this.secured = await secureConnection(this.channels, {
+        initiator: this.isOfferer === true,
+        channelSecret: this.channelSecret ?? this.secret,
+      });
+    } catch (error) {
+      this.setState("lost");
+      throw error;
+    }
     this.setState("open");
   }
 
@@ -210,6 +231,7 @@ class Link {
   }
 
   async onIceOffer(control, sdp) {
+    await this.useRelay();
     await this.pc.setRemoteDescription({ type: "offer", sdp });
     await this.pc.setLocalDescription(await this.pc.createAnswer());
     await waitForGathering(this.pc);
@@ -223,6 +245,7 @@ class Link {
       this.channels.control.readyState !== "open"
     )
       return;
+    await this.useRelay();
     await this.pc.setLocalDescription(
       await this.pc.createOffer({ iceRestart: true }),
     );
@@ -242,6 +265,7 @@ export class SenderLink extends Link {
     // A reconnect reuses the invitation's secret, so the same link keeps working.
     this.secret =
       secret ?? crypto.getRandomValues(new Uint8Array(LINK_SECRET_BYTES));
+    await this.useRelay();
     await this.pc.setLocalDescription(await this.pc.createOffer());
     await waitForGathering(this.pc);
     this.offerSdp = this.pc.localDescription.sdp;
@@ -271,6 +295,7 @@ export class ReceiverLink extends Link {
       throw new SignalError("That is not an invitation from a sender.");
     this.secret = secret;
     this.offerSdp = desc.sdp;
+    await this.useRelay();
     await this.pc.setRemoteDescription(desc);
     await this.pc.setLocalDescription(await this.pc.createAnswer());
     await waitForGathering(this.pc);

@@ -9,11 +9,13 @@ import {
   HardDrive,
   Loader2,
   PlugZap,
+  RotateCcw,
   TriangleAlert,
 } from "lucide-react";
 import { useState } from "react";
 import { describeNet, noAddresses } from "@/components/connect-net";
 import { ErrorNote, StepFrame } from "@/components/step-frame";
+import { useStaged, useStorageRoom } from "@/components/staging-info";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { STATUS } from "@/engine/progress";
@@ -39,6 +41,10 @@ export function ReviewPanel() {
   const { job, caps, settings, error } = useAppState();
   const review = job.review;
   const [showIssues, setShowIssues] = useState(false);
+  const { items: staged } = useStaged(caps.canStage);
+  const earlier = staged.find((item) => item.key === review.key);
+  const free = useStorageRoom(caps.canStage);
+  const tooLittle = free !== null && free < review.largestBytes * 2;
   return (
     <StepFrame
       wide
@@ -53,7 +59,10 @@ export function ReviewPanel() {
             </span>
             <div className="min-w-0">
               <p className="truncate font-serif text-2xl font-medium">
-                {review.root || "A set of files"}
+                {review.root ||
+                  (review.fileCount === 1
+                    ? review.sample[0]
+                    : "A set of files")}
               </p>
               <p className="text-muted-foreground text-sm">
                 {formatCount(review.fileCount)}{" "}
@@ -121,6 +130,23 @@ export function ReviewPanel() {
           <h2 className="text-xl font-medium">
             {caps.canStream ? "How it is saved" : "Where it goes"}
           </h2>
+          {caps.canStage && earlier && (
+            <p
+              className="bg-primary/10 flex items-start gap-2.5 rounded-md p-3 text-sm"
+              role="status"
+            >
+              <RotateCcw
+                className="text-primary mt-0.5 shrink-0"
+                size={16}
+                aria-hidden
+              />
+              <span>
+                About <strong>{formatBytes(earlier.savedBytes)}</strong> of this
+                transfer is already safe in this browser from an earlier visit.
+                Start carries on from there; only the rest is sent.
+              </span>
+            </p>
+          )}
           <p className="flex items-start gap-2.5 text-sm">
             <HardDrive
               className="text-muted-foreground mt-0.5 shrink-0"
@@ -128,18 +154,64 @@ export function ReviewPanel() {
               aria-hidden
             />
             <span>
-              Your browser cannot see how much space is free. Make sure your
-              device has at least{" "}
-              <strong>{formatBytes(review.totalBytes)}</strong> free.
+              {caps.canStage ? (
+                <>
+                  While a file arrives it exists twice, here and as the
+                  download. Keep about{" "}
+                  <strong>
+                    {formatBytes(
+                      Math.min(review.largestBytes * 2, review.totalBytes * 2),
+                    )}
+                  </strong>{" "}
+                  free for the largest file
+                  {free !== null && (
+                    <> (this browser reports {formatBytes(free)} free)</>
+                  )}
+                  .
+                </>
+              ) : (
+                <>
+                  Your browser cannot see how much space is free. Make sure your
+                  device has at least{" "}
+                  <strong>{formatBytes(review.totalBytes)}</strong> free.
+                </>
+              )}
             </span>
           </p>
-          {caps.canStream && (
-            <p className="text-muted-foreground max-w-prose text-sm">
-              Each file goes straight to your downloads as it arrives, with
-              folders turned into the file name. Nothing is held in memory and
-              the page needs no access to your files. Your browser may ask once
-              to allow several downloads: choose Allow.
+          {caps.canStage && tooLittle && (
+            <p
+              className="text-destructive flex items-start gap-2.5 text-sm"
+              role="alert"
+            >
+              <TriangleAlert
+                className="mt-0.5 shrink-0"
+                size={16}
+                aria-hidden
+              />
+              <span>
+                That is less than the largest file needs. Free some space, or
+                choose Save without a safe copy.
+              </span>
             </p>
+          )}
+          {caps.canStage ? (
+            <p className="text-muted-foreground max-w-prose text-sm">
+              Each piece is checked and kept safe as it arrives. A file goes to
+              your downloads only once it is complete and verified, so you never
+              get a damaged one. Close the page whenever you like: open the
+              sender's link again later and it carries on from the last safe
+              piece. Your browser may ask once to allow several downloads:
+              choose Allow.
+            </p>
+          ) : (
+            caps.canStream && (
+              <p className="text-muted-foreground max-w-prose text-sm">
+                Each file goes straight to your downloads as it arrives, with
+                folders turned into the file name. Nothing is held in memory and
+                the page needs no access to your files. Your browser may ask
+                once to allow several downloads: choose Allow.
+              </p>
+            )
           )}
           {caps.canPickFolder && (
             <label className="flex items-start gap-3 text-sm">
@@ -169,6 +241,15 @@ export function ReviewPanel() {
                   ? "Choose a folder and start"
                   : "Start, saving as downloads"}
             </Button>
+            {caps.canStage && (
+              <Button
+                size="lg"
+                variant="outline"
+                onClick={() => void app.acceptTransfer({ mode: "stream" })}
+              >
+                Save without a safe copy
+              </Button>
+            )}
             {caps.canStream && caps.canPickFolder && (
               <Button
                 size="lg"
@@ -186,7 +267,16 @@ export function ReviewPanel() {
               Decline
             </Button>
           </div>
-          {caps.canStream && caps.canPickFolder && (
+          {caps.canStage && (
+            <p className="text-muted-foreground max-w-prose text-sm">
+              Without a safe copy, files go to your downloads as they arrive: no
+              extra space is needed, but a closed page cannot carry on. A folder
+              keeps your folder structure; Chrome and Edge then ask permission
+              to edit files in it and refuse a few places themselves (Downloads,
+              Desktop, Documents and system folders).
+            </p>
+          )}
+          {!caps.canStage && caps.canStream && caps.canPickFolder && (
             <p className="text-muted-foreground max-w-prose text-sm">
               A folder keeps your folder structure and lets an interrupted
               transfer carry on later. Chrome and Edge then ask permission to
@@ -209,36 +299,64 @@ export function ReviewPanel() {
 }
 
 export function DownloadsPanel() {
-  const { job } = useAppState();
+  const { job, caps } = useAppState();
   const items = job.downloads ?? [];
   if (!items.length) return null;
+  const staged = items.some((item) => item.save);
   return (
     <section aria-label="Files to save" className="surface space-y-3 p-6">
-      <h2 className="text-xl font-medium">Save your files</h2>
+      <h2 className="text-xl font-medium">
+        {staged ? "Waiting to be saved" : "Save your files"}
+      </h2>
       <p className="text-muted-foreground max-w-prose text-sm">
-        This browser cannot save into a folder, so each finished file waits
-        here. Click Save on each one. Leave this page open until you have saved
-        them all.
+        {staged
+          ? "These files arrived complete and checked, and are kept safe in this browser until your browser has taken them. Press Save for any that did not reach your downloads. Closing this page does not lose them."
+          : caps.canStream
+            ? "Each finished file waits here. Click Save on each one."
+            : "This browser cannot save into a folder, so each finished file waits here. Click Save on each one. Leave this page open until you have saved them all."}
       </p>
       <ul className="max-h-72 divide-y overflow-y-auto">
         {items.map((item) => (
           <li
-            key={item.url}
+            key={item.key ?? item.url}
             className="flex items-center justify-between gap-3 py-2"
           >
-            <span className="min-w-0 truncate text-sm" title={item.name}>
-              {item.name}
-              <span className="text-muted-foreground">
-                {" "}
-                · {formatBytes(item.size)}
+            <span className="min-w-0 text-sm" title={item.name}>
+              <span className="block truncate">
+                {item.name}
+                <span className="text-muted-foreground">
+                  {" "}
+                  · {formatBytes(item.size)}
+                </span>
               </span>
+              {item.problem && (
+                <span className="text-destructive block text-xs">
+                  {item.problem}
+                </span>
+              )}
             </span>
-            <Button asChild size="sm" variant="outline">
-              <a href={item.url} download={item.name}>
-                <Download />
-                Save
-              </a>
-            </Button>
+            {item.save ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={item.busy}
+                onClick={() => void item.save()}
+              >
+                {item.busy ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Download />
+                )}
+                {item.busy ? "Saving" : "Save"}
+              </Button>
+            ) : (
+              <Button asChild size="sm" variant="outline">
+                <a href={item.url} download={item.name}>
+                  <Download />
+                  Save
+                </a>
+              </Button>
+            )}
           </li>
         ))}
       </ul>

@@ -12,6 +12,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Globe } from "@/components/globe";
+import { Unfinished } from "@/components/unfinished";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { TIER_TEXT } from "@/engine/capabilities";
@@ -39,7 +40,7 @@ const FACTS = [
   [
     Lock,
     "Encrypted end to end",
-    "Only the two browsers can read the files, and each connection uses fresh keys. A password is optional.",
+    "Only the two browsers can read the files. Every connection is sealed with a quantum-resistant key exchange on top of the browser's own encryption. A password is optional.",
   ],
   [
     ServerOff,
@@ -54,7 +55,7 @@ const FACTS = [
   [
     RefreshCw,
     "Picks up where it stopped",
-    "Lost the connection or closed the laptop? Only what is missing is sent next time.",
+    "Lost the connection, closed the page or shut the laptop? Open the link again and only what is missing is sent.",
   ],
 ];
 
@@ -146,6 +147,8 @@ export function Home() {
           </AlertDescription>
         </Alert>
       )}
+
+      <Unfinished />
 
       <section aria-labelledby="how" className="space-y-6">
         <h2 id="how" className="text-3xl font-medium">

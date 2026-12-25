@@ -4,8 +4,6 @@
 //
 // Same shape as the other destinations (see fs.js): open(path, size) -> writer { write, close, abort }.
 
-import { MANIFEST_NAME } from "./config";
-
 const START_TIMEOUT_MS = 20_000;
 const MAX_OUT_OF_ORDER_BYTES = 256 * 1024 * 1024;
 const FRAME_LINGER_MS = 10_000;
@@ -219,23 +217,16 @@ export class StreamDestination {
     };
   }
 
-  keep(path, text) {
-    return this.open(path, new TextEncoder().encode(text).length).then(
-      async (writer) => {
-        await writer.write(0, new TextEncoder().encode(text));
-        await writer.close();
-      },
-    );
-  }
-
   async readText() {
     return null;
   }
 
-  /** Only the date manifest is worth giving the person; the resume record is for folders. */
-  async writeText(path, text) {
-    if (path.split("/").pop() === MANIFEST_NAME) await this.keep(path, text);
-  }
+  /**
+   * Nothing to write: the resume record and the date manifest are for folders (the manifest is what the Python
+   * tool reads). Giving the person a second, unrequested download would also make the browser ask about
+   * "several downloads" for a transfer that is a single file.
+   */
+  async writeText() {}
 
   async readPiece() {
     throw new Error("Files saved as downloads cannot be checked again");
